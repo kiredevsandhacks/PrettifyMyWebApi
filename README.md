@@ -3,6 +3,7 @@ All of your rows can be quickly viewed and edited! Even when fields are not avai
 How to use:
 - Click the extension button when viewing a form to open the current row in the Dataverse Web Api and prettify the output!
 - When viewing a 'solution-aware' flow in make.powerautomate.com, use the extension to open it in the Dataverse Web Api. Click the Edit Flow button in the top right to export and then edit your flow definition! This is very convenient for renaming actions/variables or as a last measure for working around bugs, when the default flow UI just doesn't want to cooperate (Power Automate developers will relate to this).
+- When viewing a web resource (a row of webresourceset) in the Dataverse Web Api, click the Edit Web Resource button in the top right to edit its content. JavaScript, JSON, CSS, HTML and XML (including XSL, SVG and RESX) are highlighted, checked and can be prettified. Save your changes, or save and publish them in one go.
 - When already viewing a row or query in the Dataverse Web Api, just use the extension to prettify!
 
 You no longer need to open your solutions to view the values for your Option Sets/Choices. Simply open the row and prettify the output.

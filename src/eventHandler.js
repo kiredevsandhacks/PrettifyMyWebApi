@@ -197,8 +197,8 @@
         await openInWebApi(getLegacyWebApiUrl);
     } else if (/\/api\/data\/v\d+\.\d+\//.test(window.location.pathname)) {
         // the host check is for supporting on-prem, where we always want to resort to the postmessage based flow
-        // we only need total reload on the workflows table when viewing a single record, because of the monaco editor
-        if (window.location.hash === '#p' && /\/api\/data\/v\d+\.\d+\/workflows\(/.test(window.location.pathname) && window.location.host.endsWith(".dynamics.com")) {
+        // we only need total reload on the workflows and webresourceset tables when viewing a single record, because of the monaco editor
+        if (window.location.hash === '#p' && /\/api\/data\/v\d+\.\d+\/(workflows|webresourceset)\(/.test(window.location.pathname) && window.location.host.endsWith(".dynamics.com")) {
             window.location.reload();
         } else {
             window.location.hash = 'p';
