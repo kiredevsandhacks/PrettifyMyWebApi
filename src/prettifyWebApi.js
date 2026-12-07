@@ -101,6 +101,7 @@
         copyBusy: false,
         foundNavigationProperties: [],
         mainView: null,
+        monacoLoaded: false, // the flow or web resource editor was loaded into this page
     };
 
     const memoizedCalls = {};
@@ -1167,10 +1168,11 @@
             isCreateMode ? null : el('a', { href: window.location.href.split('#')[0], title: 'Show the response of the Web Api as is' }, 'raw json'),
         ]);
 
-        const clientdata = state.originalRecord?.clientdata;
-        // not for a new row, where originalRecord is still the flow which was open
-        if (!isMultiple && !isCreateMode && pluralName === 'workflows' && typeof clientdata === 'string' && clientdata.startsWith('{"')) {
-            createMonacoEditorControls(panel, header, singleRecordId, clientdata);
+        // not for a new row, where originalRecord is still the flow or web resource which was open
+        const editorDocument = isMultiple || isCreateMode ? null : getEditorDocument(pluralName, state.originalRecord);
+
+        if (editorDocument) {
+            createMonacoEditorControls(panel, header, singleRecordId, editorDocument);
         }
 
         return { panel, header };
@@ -1234,7 +1236,7 @@
             setHeaderState('saving');
             await submitEdit(pluralName, id, isCreateMode);
         }, 'primaryLink');
-        const cancelLink = actionLink('cancel', () => reloadPage(pluralName));
+        const cancelLink = actionLink('cancel', () => reloadPage());
         // below the changes, away from 'save' in the header, so a double click on 'save' does not commit
         const commitLink = actionLink('commit save', async () => {
             const { changes, impersonateHeader } = menu.pendingSave;
@@ -2056,7 +2058,7 @@
             // show the plain error, and cancel the edit once it is dismissed
             console.error(error);
             alert(error?.message ?? String(error));
-            await reloadPage(pluralName);
+            await reloadPage();
             return;
         }
 
@@ -2379,7 +2381,7 @@
             const { primaryIdAttribute } = await retrieveEntityInfo(pluralName);
             window.location.href = apiUrl + pluralName + '(' + json[primaryIdAttribute] + ')#p';
         } else {
-            await reloadPage(pluralName);
+            await reloadPage();
         }
 
         // the actions stay disabled until the page is replaced
@@ -2459,8 +2461,8 @@
         });
     }
 
-    async function reloadPage(pluralName) {
-        if (pluralName === 'workflows') {
+    async function reloadPage() {
+        if (state.monacoLoaded) {
             window.location.reload(); // the monaco editor fails us when re-initializing, so just reload
         } else {
             await makeItPretty();
@@ -2622,8 +2624,27 @@
     }
 
     // ---------------------------------------------------------------------
-    // Flow editor (monaco)
+    // Flow and web resource editor (monaco)
     // ---------------------------------------------------------------------
+
+    // the web resource types which are text (html, css, script, xml, xsl, svg and resx), and the language of the editor for them
+    const webResourceLanguages = { 1: 'html', 2: 'css', 3: 'javascript', 4: 'xml', 9: 'xml', 11: 'xml', 12: 'xml' };
+
+    // What the editor edits of a row: the definition of a flow, or the content of a web resource. Null when the row has neither.
+    // The content of a flow is json. The content of a web resource is a base64 encoded file in the language of its type,
+    // whether it is json after all (there is no type for that) is up to the editor.
+    function getEditorDocument(pluralName, record) {
+        if (pluralName === 'workflows' && typeof record.clientdata === 'string' && record.clientdata.startsWith('{"')) {
+            return { editorType: 'flow', label: 'flow', documentName: record.name ?? '', content: record.clientdata };
+        }
+
+        // an empty web resource has null as its content, without content the column was not selected
+        if (pluralName === 'webresourceset' && record.content !== undefined && webResourceLanguages[record.webresourcetype]) {
+            return { editorType: 'webresource', label: 'web resource', documentName: record.name ?? '', language: webResourceLanguages[record.webresourcetype], content: record.content ?? '' };
+        }
+
+        return null;
+    }
 
     function checkIfJsonViewerEnabled() {
         try {
@@ -2640,30 +2661,30 @@
         document.head.appendChild(el('script', { type: 'text/javascript', src: chrome.runtime.getURL(path), on: onLoad ? { load: onLoad } : {} }));
     }
 
-    // Adds 'edit flow' to the actions in the header. It is disabled until the editor has loaded:
+    // Adds 'edit flow' or 'edit web resource' to the actions in the header. It is disabled until the editor has loaded:
     // the editor runs in the page context (initMonaco.js), which activates the link and handles its clicks.
-    function createMonacoEditorControls(mainPanel, header, recordId, clientdata) {
+    function createMonacoEditorControls(mainPanel, header, recordId, { label, ...editorData }) {
         if (checkIfJsonViewerEnabled()) {
-            header.readActions.append(el('span', { className: 'muted', title: 'Currently, editing Flows is only possible in Chrome. Work in progress.' }, 'edit flow'));
+            header.readActions.append(el('span', { className: 'muted', title: `Currently, editing a ${label} is only possible in Chrome. Work in progress.` }, 'edit ' + label));
             return;
         }
 
         header.readActions.append(el('a', {
-            className: 'editFlowLink disabled',
+            className: 'monacoEditLink disabled',
             href: '#',
-            title: 'Loading the flow editor…',
+            title: `Loading the ${label} editor…`,
             on: { click: (e) => e.preventDefault() }
-        }, 'edit flow'));
+        }, 'edit ' + label));
 
         // the editor runs in the page context, pass the data it needs through the dataset
         Object.assign(mainPanel.dataset, {
             chromeRuntimeUrl: chrome.runtime.getURL(''),
-            flowName: state.originalRecord.name,
             recordId,
             apiUrl,
-            clientdata
+            ...editorData
         });
 
+        state.monacoLoaded = true;
         loadPageScript('libs/monaco/loader.js', () => loadPageScript('libs/monaco/initMonaco.js'));
     }
 
@@ -3361,7 +3382,7 @@
                 top: -10px;
             }
 
-            /* flow editor */
+            /* flow and web resource editor */
 
             .monacoContainer {
                 height: 94vh;
