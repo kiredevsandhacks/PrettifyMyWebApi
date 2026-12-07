@@ -99,7 +99,15 @@
                     const response = await fetch(rowUrl + '/Microsoft.Dynamics.CRM.RetrieveUnpublished()', { headers: { 'accept': 'application/json', 'Cache-Control': 'no-cache' } });
 
                     if (response.ok) {
-                        savedContent = (await response.json()).content ?? '';
+                        const unpublished = await response.json();
+
+                        // null is an empty web resource. Without the column the response is not what is expected here,
+                        // and reading that as empty would have the next save wipe the web resource.
+                        if (unpublished.content !== undefined) {
+                            savedContent = unpublished.content ?? '';
+                        } else {
+                            console.warn('PrettifyMyWebApi: the unpublished web resource has no content column, the published content is edited');
+                        }
                     } else {
                         console.warn(`PrettifyMyWebApi: could not retrieve the unpublished content of this web resource, the published content is edited: ${response.status} - ${await response.text()}`);
                     }
