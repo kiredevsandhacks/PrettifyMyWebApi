@@ -120,8 +120,9 @@
             },
 
             async save(text) {
-                const content = encodeText(text, hasByteOrderMark);
-                const response = await sendJson('PATCH', rowUrl, { content });
+                // an empty web resource has no content (null), not a file with nothing or only a byte order mark in it
+                const content = text === '' ? '' : encodeText(text, hasByteOrderMark);
+                const response = await sendJson('PATCH', rowUrl, { content: content === '' ? null : content });
 
                 if (response.ok) {
                     savedContent = content;
