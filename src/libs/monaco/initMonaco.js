@@ -82,7 +82,7 @@
         // the content is a base64 encoded file. The row of this page has the published content.
         let publishedContent = mainPanel.dataset.content;
         let savedContent = publishedContent;
-        let encoding = null; // how the text of the file is encoded, it is saved the same way
+        let hasByteOrderMark = false; // the file is saved the way it was, with or without the mark
 
         return {
             label: 'web resource',
@@ -108,7 +108,7 @@
                 }
 
                 const decoded = decodeText(savedContent);
-                encoding = decoded.encoding;
+                hasByteOrderMark = decoded.hasByteOrderMark;
 
                 this.language = isJson(documentName, decoded.text) ? 'json' : mainPanel.dataset.language;
 
@@ -120,7 +120,7 @@
             },
 
             async save(text) {
-                const content = encodeText(text, encoding);
+                const content = encodeText(text, hasByteOrderMark);
                 const response = await sendJson('PATCH', rowUrl, { content });
 
                 if (response.ok) {
@@ -169,14 +169,10 @@
     // Text encoding of a web resource
     // ---------------------------------------------------------------------
 
-    const byteOrderMarks = [
-        { encoding: 'utf-8', bom: [0xef, 0xbb, 0xbf] },
-        { encoding: 'utf-16le', bom: [0xff, 0xfe] },
-        { encoding: 'utf-16be', bom: [0xfe, 0xff] },
-    ];
+    const byteOrderMark = '\uFEFF';
 
-    // The text of a base64 encoded file, and how it is encoded: utf-8, or utf-16 when it starts with that byte order mark.
-    // Throws when the file is not text in that encoding, so saving can never garble it.
+    // The text of a base64 encoded utf-8 file, and whether it starts with a byte order mark.
+    // Throws when the file is not utf-8 text, so saving can never garble it.
     function decodeText(base64) {
         const binary = atob(base64);
         const bytes = new Uint8Array(binary.length);
@@ -185,43 +181,27 @@
             bytes[i] = binary.charCodeAt(i);
         }
 
-        const mark = byteOrderMarks.find(m => m.bom.every((byte, i) => bytes[i] === byte));
-        const encoding = { name: mark?.encoding ?? 'utf-8', bom: mark?.bom ?? [] };
-
         let text;
         try {
-            // fatal: fail instead of replacing what cannot be decoded. ignoreBOM: the mark is cut off here, anything after it is text
-            text = new TextDecoder(encoding.name, { fatal: true, ignoreBOM: true }).decode(bytes.subarray(encoding.bom.length));
+            // fatal: fail instead of replacing what cannot be decoded. ignoreBOM: the mark stays in the text, it is cut off below
+            text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
         } catch {
             text = null;
         }
 
-        // a null character is not text either, e.g. utf-16 without a byte order mark
+        // a null character is not text either
         if (text == null || text.includes('\0')) {
-            throw new Error('The content of this web resource is not utf-8 text (or utf-16 text with a byte order mark), so it cannot be edited here');
+            throw new Error('The content of this web resource is not utf-8 text, so it cannot be edited here');
         }
 
-        return { text, encoding };
+        const hasByteOrderMark = text.startsWith(byteOrderMark);
+
+        return { text: hasByteOrderMark ? text.slice(byteOrderMark.length) : text, hasByteOrderMark };
     }
 
     // the opposite of decodeText
-    function encodeText(text, encoding) {
-        let textBytes;
-
-        if (encoding.name === 'utf-8') {
-            textBytes = new TextEncoder().encode(text);
-        } else {
-            textBytes = new Uint8Array(text.length * 2);
-            const view = new DataView(textBytes.buffer);
-
-            for (let i = 0; i < text.length; i++) {
-                view.setUint16(i * 2, text.charCodeAt(i), encoding.name === 'utf-16le');
-            }
-        }
-
-        const bytes = new Uint8Array(encoding.bom.length + textBytes.length);
-        bytes.set(encoding.bom);
-        bytes.set(textBytes, encoding.bom.length);
+    function encodeText(text, hasByteOrderMark) {
+        const bytes = new TextEncoder().encode(hasByteOrderMark ? byteOrderMark + text : text);
 
         // in chunks, a large file has too many bytes to pass as arguments at once
         const chunkSize = 0x8000;
