@@ -18,10 +18,12 @@
     const totalRecordCountLimitExceededKey = '@Microsoft.Dynamics.CRM.totalrecordcountlimitexceeded';
     const odataCountKey = '@odata.count';
     const nextLinkKey = '@odata.nextLink';
+    const pagingCookieKey = '@Microsoft.Dynamics.CRM.fetchxmlpagingcookie'; // the next page of a FetchXML query
+    const moreRecordsKey = '@Microsoft.Dynamics.CRM.morerecords';
 
     const annotationTypes = [formattedValueType, navigationPropertyType, lookupType];
     const hiddenKeys = [contextKey, metaDataKey, etagKey];
-    const hiddenCollectionKeys = [...hiddenKeys, totalRecordCountKey, totalRecordCountLimitExceededKey];
+    const hiddenCollectionKeys = [...hiddenKeys, totalRecordCountKey, totalRecordCountLimitExceededKey, pagingCookieKey, moreRecordsKey];
 
     const emptyGuid = '00000000-0000-0000-0000-000000000000';
     const guidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1190,12 +1192,23 @@
         if (canFind) {
             findLink = actionLink('find', () => openFind(initialPluralName, logicalName));
             findLink.title = 'Filter, sort and choose the columns of these rows';
+        } else if (canCreateOrBrowse && !isMultiple && singleRecordId != null && !isSingleColumnValueOnly
+            && (logicalName === 'savedquery' || logicalName === 'userquery') && typeof json.returnedtypecode === 'string' && typeof json.fetchxml === 'string') {
+            // a view opens its own query in find, on the table it shows
+            const viewPluralName = await retrievePluralName(json.returnedtypecode);
+            if (viewPluralName) {
+                const viewParameter = logicalName === 'savedquery' ? 'savedQuery' : 'userQuery';
+                findLink = el('a', { href: buildQueryUrl(viewPluralName, [[viewParameter, stripBraces(singleRecordId)]]) + findHash, title: `Open the query of this view in find` }, 'find');
+            }
         } else if (canCreateOrBrowse && !isMultiple && singleRecordId != null && !isSingleColumnValueOnly) {
-            findLink = el('a', { href: `${apiUrl}${initialPluralName}?$top=50${findHash}`, title: `Find rows of ${logicalName}` }, 'find');
+            const fetch = xmlElement('fetch', { count: '50' }, [xmlElement('entity', { name: logicalName }, [xmlElement('all-attributes')])]);
+            findLink = el('a', { href: buildQueryUrl(initialPluralName, [['fetchXml', renderXml(fetch)]]) + findHash, title: `Find rows of ${logicalName}` }, 'find');
         }
 
         const rawJsonLink = isCreateMode ? null : el('a', { href: window.location.href.split('#')[0], title: 'Show the response of the Web Api as is' }, 'raw json');
-        const nextPageLink = isMultiple && typeof json[nextLinkKey] === 'string' ? createNextPageLink(json[nextLinkKey]) : null;
+        const nextPageLink = !isMultiple ? null
+            : typeof json[nextLinkKey] === 'string' ? createNextPageLink(json[nextLinkKey])
+                : json[moreRecordsKey] === true ? createFetchNextPageLink(json[pagingCookieKey]) : null;
         const layoutLink = isMultiple ? createLayoutLink() : null;
 
         state.updatePageActions = () => setActions(header.readActions, state.find?.open && canFind
@@ -2715,102 +2728,124 @@
     // ---------------------------------------------------------------------
 
     /*
-     * Find builds a query on the table of the page: a filter, the columns, the sort and the number of rows.
-     * The query lives in the url: 'run' opens the url of the query with #pq, which shows the rows with find open above them.
+     * Find builds a FetchXML query on the table of the page: a filter, the columns, the sort and the rows per page.
+     * The query lives in the url as ?fetchXml=: 'run' opens it with #pq, which shows the rows with find open above them.
      * So back, bookmarks and shared links work, and find keeps nothing of its own between pages.
+     * Find also opens the query of a view (?savedQuery= or ?userQuery=), and reads an OData query ($filter, $select, ...),
+     * which it runs as FetchXML from then on.
      *
      * The filter is a tree of nodes:
      *   group:     { kind: 'group', match, children }               match: 'all', 'any' or 'none' of the children match
-     *   condition: { kind: 'condition', column, operator, value, values, valueColumn }
+     *   condition: { kind: 'condition', column, operator, value, values, valueColumn }   operator: a FetchXML operator
      *   lookup:    { kind: 'lookup', navigation, match, children }   conditions on the row a lookup column points to
      *   related:   { kind: 'related', navigation, quantifier, match, children }
      *              conditions on the rows which point to this row, quantifier: 'any', 'all' or 'none' of them match
-     * writeFilter writes it as $filter, readFilter reads it back.
+     * Lookups and related rows are written as link-entity elements inside the filter, with link-type any, not any or all.
+     * FetchXML has no 'not': a group of which none match is written with the opposite of each of its conditions.
+     * writeFetch writes the query as FetchXML, readFetch reads it back.
      */
 
     const findHash = '#pq';
     const findCachePrefix = 'pfwaFind:';
     const layoutStorageKey = 'pfwaCollectionLayout';
+    const maxUrlLength = 32768; // of a GET request to the Web API
 
-    // the operators which compare a column with a value, or with another column of the same row
+    // the operators which compare a column with a value, or with another column of the same row (valueof)
     const comparisonOperators = ['eq', 'ne', 'gt', 'ge', 'lt', 'le'];
-    const textFunctions = ['contains', 'startswith', 'endswith'];
 
-    // the Dataverse query functions on dates: without a value, and with a number of units ('in the last x days')
-    const dateFunctions = ['Today', 'Yesterday', 'Tomorrow', 'ThisWeek', 'ThisMonth', 'ThisYear', 'LastWeek', 'LastMonth', 'LastYear', 'NextWeek', 'NextMonth', 'NextYear'];
-    const dateXFunctions = ['LastXHours', 'LastXDays', 'LastXWeeks', 'LastXMonths', 'LastXYears', 'NextXHours', 'NextXDays', 'NextXWeeks', 'NextXMonths', 'NextXYears', 'OlderThanXDays', 'OlderThanXWeeks', 'OlderThanXMonths', 'OlderThanXYears'];
-    const userFunctions = ['EqualUserId', 'NotEqualUserId', 'EqualUserTeams', 'EqualUserOrUserTeams'];
-    const listFunctions = ['In', 'NotIn', 'ContainValues', 'DoesNotContainValues'];
-    const pairFunctions = ['Between', 'NotBetween'];
-    const valueFunctions = ['On', 'OnOrAfter', 'OnOrBefore'];
-    const findFunctions = [...dateFunctions, ...dateXFunctions, ...userFunctions, ...listFunctions, ...pairFunctions, ...valueFunctions];
+    // contains is not a FetchXML operator: it is written as like '%value%'
+    const likeOperators = { 'contains': 'like', 'not-contain': 'not-like' };
+
+    // find escapes the wildcards in the values of these operators, so a value is matched as it was typed
+    const wildcardOperators = ['contains', 'not-contain', 'begins-with', 'not-begin-with', 'ends-with', 'not-end-with'];
+
+    const dateOperators = ['today', 'yesterday', 'tomorrow', 'this-week', 'this-month', 'this-year', 'last-week', 'last-month', 'last-year', 'next-week', 'next-month', 'next-year', 'last-seven-days', 'next-seven-days'];
+    const dateXOperators = ['last-x-hours', 'last-x-days', 'last-x-weeks', 'last-x-months', 'last-x-years', 'next-x-hours', 'next-x-days', 'next-x-weeks', 'next-x-months', 'next-x-years', 'olderthan-x-minutes', 'olderthan-x-hours', 'olderthan-x-days', 'olderthan-x-weeks', 'olderthan-x-months', 'olderthan-x-years'];
+    const fiscalOperators = ['this-fiscal-year', 'this-fiscal-period', 'last-fiscal-year', 'last-fiscal-period', 'next-fiscal-year', 'next-fiscal-period'];
+    const fiscalXOperators = ['last-x-fiscal-years', 'last-x-fiscal-periods', 'next-x-fiscal-years', 'next-x-fiscal-periods'];
+    const userOperators = ['eq-userid', 'ne-userid', 'eq-userteams', 'eq-useroruserteams', 'eq-useroruserhierarchy', 'eq-useroruserhierarchyandteams', 'eq-businessid', 'ne-businessid', 'eq-userlanguage'];
+    const listOperators = ['in', 'not-in', 'contain-values', 'not-contain-values'];
+    const pairOperators = ['between', 'not-between', 'in-fiscal-period-and-year', 'in-or-before-fiscal-period-and-year', 'in-or-after-fiscal-period-and-year'];
+    const oneValueOperators = [...comparisonOperators, ...Object.keys(likeOperators), 'like', 'not-like', 'begins-with', 'not-begin-with', 'ends-with', 'not-end-with',
+        'on', 'on-or-after', 'on-or-before', 'above', 'under', 'not-under', 'eq-or-above', 'eq-or-under', 'in-fiscal-year', 'in-fiscal-period'];
+    const noValueOperators = ['null', 'not-null', ...dateOperators, ...fiscalOperators, ...userOperators];
+    const knownOperators = new Set([...oneValueOperators, ...noValueOperators, ...dateXOperators, ...fiscalXOperators, ...listOperators, ...pairOperators]);
+
+    // FetchXML has no 'not', so a condition in a group of which none match is written as its opposite.
+    // These are exact opposites, also for rows without a value: neither 'eq' nor 'ne' matches those.
+    const oppositeOperators = new Map([
+        ['eq', 'ne'], ['gt', 'le'], ['ge', 'lt'], ['like', 'not-like'], ['contains', 'not-contain'], ['begins-with', 'not-begin-with'], ['ends-with', 'not-end-with'],
+        ['in', 'not-in'], ['between', 'not-between'], ['null', 'not-null'], ['contain-values', 'not-contain-values'], ['eq-userid', 'ne-userid'],
+        ['eq-businessid', 'ne-businessid'], ['under', 'not-under'],
+    ].flatMap(([a, b]) => [[a, b], [b, a]]));
 
     const findOperatorLabels = {
-        eq: 'equals', ne: 'does not equal', gt: 'is greater than', ge: 'is greater than or equal to', lt: 'is less than', le: 'is less than or equal to',
-        contains: 'contains', notcontains: 'does not contain', startswith: 'begins with', notstartswith: 'does not begin with', endswith: 'ends with', notendswith: 'does not end with',
-        null: 'does not contain data', notnull: 'contains data',
-        In: 'is one of', NotIn: 'is not one of', Between: 'is between', NotBetween: 'is not between',
-        ContainValues: 'contains', DoesNotContainValues: 'does not contain',
-        On: 'on', OnOrAfter: 'on or after', OnOrBefore: 'on or before',
-        EqualUserId: 'equals current user', NotEqualUserId: 'does not equal current user', EqualUserTeams: `equals current user's teams`, EqualUserOrUserTeams: 'equals current user or their teams',
+        'eq': 'equals', 'ne': 'does not equal', 'gt': 'is greater than', 'ge': 'is greater than or equal to', 'lt': 'is less than', 'le': 'is less than or equal to',
+        'contains': 'contains', 'not-contain': 'does not contain', 'begins-with': 'begins with', 'not-begin-with': 'does not begin with', 'ends-with': 'ends with', 'not-end-with': 'does not end with',
+        'like': 'is like', 'not-like': 'is not like',
+        'null': 'does not contain data', 'not-null': 'contains data',
+        'in': 'is one of', 'not-in': 'is not one of', 'between': 'is between', 'not-between': 'is not between',
+        'contain-values': 'contains', 'not-contain-values': 'does not contain',
+        'on': 'on', 'on-or-after': 'on or after', 'on-or-before': 'on or before',
+        'last-seven-days': 'in the last 7 days', 'next-seven-days': 'in the next 7 days',
+        'eq-userid': 'equals current user', 'ne-userid': 'does not equal current user', 'eq-userteams': `equals current user's teams`,
+        'eq-useroruserteams': 'equals current user or their teams', 'eq-useroruserhierarchy': 'equals current user or their reporting hierarchy',
+        'eq-businessid': `equals current user's business unit`, 'ne-businessid': `does not equal current user's business unit`,
     };
 
     // for dates, greater and less than read as after and before
-    const dateOperatorLabels = { gt: 'after', ge: 'at or after', lt: 'before', le: 'at or before' };
+    const dateOperatorLabels = { gt: 'after', ge: 'on or after the time', lt: 'before', le: 'on or before the time' };
 
-    const isFunctionOperator = operator => /^[A-Z]/.test(operator);
-
-    // e.g. LastXDays => 'in the last x days', ThisWeek => 'this week'
+    // e.g. last-x-days => 'in the last x days', this-week => 'this week'
     function operatorLabel(operator, type) {
         if (type === 'date' && dateOperatorLabels[operator]) {
             return dateOperatorLabels[operator];
         }
 
         return findOperatorLabels[operator] ?? operator
-            .replace(/^LastX/, 'in the last x ')
-            .replace(/^NextX/, 'in the next x ')
-            .replace(/^OlderThanX/, 'older than x ')
-            .replace(/([a-z])([A-Z])/g, '$1 $2')
-            .toLowerCase();
+            .replace(/^last-x-/, 'in the last x ')
+            .replace(/^next-x-/, 'in the next x ')
+            .replace(/^olderthan-x-/, 'older than x ')
+            .replaceAll('-', ' ');
     }
 
-    // what an operator compares with: nothing, one value, a number of units, two values or a list of values
-    function findValueKind(operator) {
-        if (operator === 'null' || operator === 'notnull' || dateFunctions.includes(operator) || userFunctions.includes(operator)) {
+    // what an operator compares with: nothing, one value, a number of units, two values or a list of values.
+    // An operator find does not know, e.g. from a view, keeps the values it was read with.
+    function findValueKind(operator, node) {
+        if (noValueOperators.includes(operator)) {
             return 'none';
-        } else if (dateXFunctions.includes(operator)) {
+        } else if (dateXOperators.includes(operator) || fiscalXOperators.includes(operator)) {
             return 'x';
-        } else if (pairFunctions.includes(operator)) {
+        } else if (pairOperators.includes(operator)) {
             return 'two';
-        } else if (listFunctions.includes(operator)) {
+        } else if (listOperators.includes(operator)) {
             return 'list';
+        } else if (knownOperators.has(operator) || node == null) {
+            return 'one';
         }
-        return 'one';
+        return node.values?.length ? 'list' : node.value ? 'one' : 'none';
     }
 
-    // The operators which can be used on a column. The query functions only on the columns of the table itself:
-    // their PropertyName is a column of the table, not a path through a lookup or a related row.
-    function findOperatorsFor(type, column, scope) {
-        const empty = ['notnull', 'null'];
+    // the operators which can be used on a column, as Advanced Find offers them
+    function findOperatorsFor(type, column) {
+        const empty = ['not-null', 'null'];
         const targets = column?.targets ?? [];
-        let operators;
 
         switch (type) {
-            case 'text': operators = ['eq', 'ne', 'contains', 'notcontains', 'startswith', 'notstartswith', 'endswith', 'notendswith', 'In', 'NotIn', ...empty]; break;
-            case 'number': operators = ['eq', 'ne', 'gt', 'ge', 'lt', 'le', 'Between', 'NotBetween', 'In', 'NotIn', ...empty]; break;
-            case 'date': operators = ['On', 'OnOrAfter', 'OnOrBefore', 'gt', 'lt', ...dateFunctions, ...dateXFunctions, ...empty]; break;
-            case 'choice': operators = ['eq', 'ne', 'In', 'NotIn', ...empty]; break;
-            case 'choices': operators = ['ContainValues', 'DoesNotContainValues', ...empty]; break;
-            case 'id': operators = ['eq', 'ne', 'In', 'NotIn', ...empty]; break;
-            case 'lookup': operators = [
-                'eq', 'ne',
-                ...(targets.includes('systemuser') ? ['EqualUserId', 'NotEqualUserId'] : []),
-                ...(targets.includes('team') ? ['EqualUserTeams', 'EqualUserOrUserTeams'] : []),
-                ...empty]; break;
-            default: operators = ['eq', 'ne', ...empty];
+            case 'text': return ['eq', 'ne', 'contains', 'not-contain', 'begins-with', 'not-begin-with', 'ends-with', 'not-end-with', 'like', 'not-like', 'in', 'not-in', ...empty];
+            case 'number': return ['eq', 'ne', 'gt', 'ge', 'lt', 'le', 'between', 'not-between', 'in', 'not-in', ...empty];
+            case 'date': return ['on', 'on-or-after', 'on-or-before', 'gt', 'lt', ...dateOperators, ...dateXOperators, 'between', ...empty];
+            case 'choice': return ['eq', 'ne', 'in', 'not-in', ...empty];
+            case 'choices': return ['contain-values', 'not-contain-values', ...empty];
+            case 'id': return ['eq', 'ne', 'in', 'not-in', ...empty];
+            case 'lookup': return [
+                'eq', 'ne', 'in', 'not-in',
+                ...(targets.includes('systemuser') ? ['eq-userid', 'ne-userid'] : []),
+                ...(targets.includes('team') ? ['eq-userteams', 'eq-useroruserteams'] : []),
+                ...(targets.includes('businessunit') ? ['eq-businessid', 'ne-businessid'] : []),
+                ...empty];
+            default: return ['eq', 'ne', ...empty];
         }
-
-        return scope.allowFunctions ? operators : operators.filter(operator => !isFunctionOperator(operator));
     }
 
     // ---------------------------------------------------------------------
@@ -2847,7 +2882,7 @@
     }
 
     // a table as find needs it: its columns with their types, the targets of its lookups and the options of its choices,
-    // the lookups to filter through and the related rows to filter on
+    // the lookups to filter through and the related rows to filter on, with the columns which join them
     async function loadFindTable(logicalName) {
         if (!/^[a-z0-9_]+$/i.test(logicalName)) {
             throw new Error('unknown table: ' + logicalName);
@@ -2855,9 +2890,9 @@
 
         const definition = `${apiUrl}EntityDefinitions(LogicalName='${logicalName}')`;
         const relationshipsQuery = '?$select=LogicalName&$expand='
-            + 'ManyToOneRelationships($select=ReferencingAttribute,ReferencingEntityNavigationPropertyName,ReferencedEntity),'
-            + 'OneToManyRelationships($select=ReferencedEntityNavigationPropertyName,ReferencingEntity,ReferencingAttribute),'
-            + 'ManyToManyRelationships($select=Entity1LogicalName,Entity2LogicalName,Entity1NavigationPropertyName,Entity2NavigationPropertyName)';
+            + 'ManyToOneRelationships($select=ReferencingAttribute,ReferencingEntityNavigationPropertyName,ReferencedEntity,ReferencedAttribute),'
+            + 'OneToManyRelationships($select=ReferencedEntityNavigationPropertyName,ReferencingEntity,ReferencingAttribute,ReferencedAttribute),'
+            + 'ManyToManyRelationships($select=Entity1LogicalName,Entity2LogicalName,Entity1NavigationPropertyName,Entity2NavigationPropertyName,IntersectEntityName,Entity1IntersectAttribute,Entity2IntersectAttribute)';
 
         const [entity, attributesJson, lookupsJson, relationshipsJson, ...optionSetAttributes] = await Promise.all([
             findEntityByLogicalName(logicalName),
@@ -2894,32 +2929,38 @@
             });
         }
 
+        // a lookup of this table: <link-entity name="table" from="targetAttribute" to="column">
         const lookups = (relationshipsJson.ManyToOneRelationships ?? [])
             .filter(r => r.ReferencingEntityNavigationPropertyName)
-            .map(r => ({ navigation: r.ReferencingEntityNavigationPropertyName, table: r.ReferencedEntity, column: r.ReferencingAttribute }));
+            .map(r => ({ navigation: r.ReferencingEntityNavigationPropertyName, table: r.ReferencedEntity, column: r.ReferencingAttribute, targetAttribute: r.ReferencedAttribute }));
 
+        // rows of another table which point to this one: <link-entity name="table" from="column" to="parentAttribute">
         const collections = (relationshipsJson.OneToManyRelationships ?? [])
             .filter(r => r.ReferencedEntityNavigationPropertyName)
-            .map(r => ({ navigation: r.ReferencedEntityNavigationPropertyName, table: r.ReferencingEntity, column: r.ReferencingAttribute }));
+            .map(r => ({ navigation: r.ReferencedEntityNavigationPropertyName, table: r.ReferencingEntity, column: r.ReferencingAttribute, parentAttribute: r.ReferencedAttribute }));
 
-        // a many to many relationship of a table with itself has a navigation property on both sides
+        // many to many: through the intersect table, <link-entity name="intersect" from="intersectFrom"><link-entity name="table" to="intersectTo">.
+        // A relationship of a table with itself has both sides.
         for (const r of relationshipsJson.ManyToManyRelationships ?? []) {
-            if (r.Entity1LogicalName === logicalName && r.Entity1NavigationPropertyName) {
-                collections.push({ navigation: r.Entity1NavigationPropertyName, table: r.Entity2LogicalName, manyToMany: true });
-            }
-            if (r.Entity2LogicalName === logicalName && r.Entity2NavigationPropertyName) {
-                collections.push({ navigation: r.Entity2NavigationPropertyName, table: r.Entity1LogicalName, manyToMany: true });
+            const sides = [[r.Entity1LogicalName, r.Entity1NavigationPropertyName, r.Entity2LogicalName, r.Entity1IntersectAttribute, r.Entity2IntersectAttribute],
+                [r.Entity2LogicalName, r.Entity2NavigationPropertyName, r.Entity1LogicalName, r.Entity2IntersectAttribute, r.Entity1IntersectAttribute]];
+
+            for (const [self, navigation, other, intersectFrom, intersectTo] of sides) {
+                if (self === logicalName && navigation) {
+                    collections.push({ navigation, table: other, manyToMany: true, intersect: r.IntersectEntityName, intersectFrom, intersectTo });
+                }
             }
         }
 
-        const byNavigation = (a, b) => a.navigation.localeCompare(b.navigation);
+        const byName = (a, b) => (a.column ?? a.table).localeCompare(b.column ?? b.table) || a.table.localeCompare(b.table);
 
         return {
             logicalName,
             entitySetName: entity?.EntitySetName,
+            primaryIdAttribute: entity?.PrimaryIdAttribute ?? logicalName + 'id',
             columns: new Map([...columns].sort(([a], [b]) => a.localeCompare(b))),
-            lookups: lookups.sort(byNavigation),
-            collections: collections.sort(byNavigation),
+            lookups: lookups.sort(byName),
+            collections: collections.sort((a, b) => a.table.localeCompare(b.table) || (a.column ?? a.intersect).localeCompare(b.column ?? b.intersect)),
             lookupByNavigation: new Map(lookups.map(l => [l.navigation, l])),
             collectionByNavigation: new Map(collections.map(c => [c.navigation, c])),
         };
@@ -2948,164 +2989,281 @@
     }
 
     // ---------------------------------------------------------------------
-    // Find: writing the filter
+    // Find: FetchXML elements
+    // ---------------------------------------------------------------------
+
+    // An element of FetchXML: { name, attributes: [[name, value]], children, text }. Attributes without a value are left out.
+    function xmlElement(name, attributes = {}, children = [], text = null) {
+        return {
+            name,
+            attributes: Object.entries(attributes).filter(([, value]) => value != null && value !== ''),
+            children: children.filter(Boolean),
+            text,
+        };
+    }
+
+    // attribute values are between double quotes, so a ' stays readable
+    function escapeXml(text) {
+        return String(text).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+    }
+
+    // compact for the url, or indented to read
+    function renderXml(element, pretty = false, depth = 0) {
+        const indent = pretty ? '  '.repeat(depth) : '';
+        const attributes = element.attributes.map(([name, value]) => ` ${name}="${escapeXml(value)}"`).join('');
+
+        if (element.text != null) {
+            return `${indent}<${element.name}${attributes}>${escapeXml(element.text)}</${element.name}>`;
+        }
+
+        if (element.children.length === 0) {
+            return `${indent}<${element.name}${attributes}${pretty ? ' />' : '/>'}`;
+        }
+
+        const children = element.children.map(child => renderXml(child, pretty, depth + 1));
+
+        return pretty
+            ? `${indent}<${element.name}${attributes}>\n${children.join('\n')}\n${indent}</${element.name}>`
+            : `<${element.name}${attributes}>${children.join('')}</${element.name}>`;
+    }
+
+    // an element of a parsed document as a FetchXML element, e.g. a link-entity which is kept as it is
+    function fromDomElement(node) {
+        const element = xmlElement(node.tagName, Object.fromEntries([...node.attributes].map(a => [a.name, a.value])), [...node.children].map(fromDomElement));
+
+        if (node.children.length === 0 && node.textContent !== '') {
+            element.text = node.textContent;
+        }
+
+        return element;
+    }
+
+    function parseXml(text) {
+        const doc = new DOMParser().parseFromString(text, 'application/xml');
+
+        if (doc.getElementsByTagName('parsererror').length) {
+            throw new Error('the FetchXML is not valid XML');
+        }
+
+        return doc;
+    }
+
+    // matched as typed: % _ and [ are wildcards in like, begins-with and ends-with, [%] is a %
+    function escapeWildcards(text) {
+        return text.replace(/[%_[]/g, '[$&]');
+    }
+
+    function unescapeWildcards(text) {
+        return text.replace(/\[([%_[])\]/g, '$1');
+    }
+
+    function hasWildcards(text) {
+        return /[%_[]/.test(text.replace(/\[[%_[]\]/g, ''));
+    }
+
+    // ---------------------------------------------------------------------
+    // Find: writing FetchXML
     // ---------------------------------------------------------------------
 
     const datePattern = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/;
     const numberPattern = /^-?\d+(\.\d+)?$/;
 
-    function joinWord(match) {
-        return match === 'all' ? 'and' : 'or';
+    // _parentcustomerid_value, as OData names a lookup, is the column parentcustomerid
+    function stripLookupProperty(name) {
+        return /^_.+_value$/.test(name) ? lookupFieldName(name) : name;
     }
 
-    // Writes the filter as $filter. Returns the text and the problems which keep it from running, e.g. a missing value.
-    function writeFilter(filter) {
+    // The query as FetchXML, and the problems which keep it from running, e.g. a missing value
+    function writeFetch(find) {
         const problems = [];
-        const scope = { table: findNodeTables.get(filter) ?? null, prefix: '', variables: [] };
-        const text = writeGroup(filter, scope, null, problems) ?? '';
+        const scope = { table: find.table };
 
-        return { text, problems };
+        const columns = find.columns.map(stripLookupProperty);
+        const orders = find.sort.filter(s => s.column).map(s => xmlElement('order', { attribute: stripLookupProperty(s.column), descending: s.direction === 'desc' ? 'true' : null }));
+        const filter = writeGroupElement(find.filter, scope, false, problems);
+
+        const rows = String(find.rows ?? '').trim();
+        if (rows && (!/^\d+$/.test(rows) || rows === '0' || Number(rows) > 5000)) {
+            problems.push('rows per page: needs a whole number up to 5000');
+        }
+
+        const entity = xmlElement('entity', { name: find.logicalName }, [
+            ...(columns.length ? columns.map(name => xmlElement('attribute', { name })) : [xmlElement('all-attributes')]),
+            ...orders,
+            filter,
+            ...find.kept,
+        ]);
+
+        const fetch = xmlElement('fetch', { count: rows, returntotalrecordcount: find.count ? 'true' : null, ...find.fetchAttributes }, [entity]);
+
+        return { element: fetch, problems };
     }
 
-    // 'all' joins the children with and, 'any' with or, 'none' negates them joined with or.
-    // A group inside another group is put between parentheses, so it is read back as a group.
-    function writeGroup(group, scope, parentMatch, problems) {
-        // a lookup which is written as part of the group gives a part per condition
-        const parts = group.children.flatMap(child => writeNode(child, scope, group.match, problems) ?? []).filter(Boolean);
+    // A filter of the children of a group. negated writes the opposite of the group, as FetchXML has no 'not':
+    // none of [a, b] is all of [not a, not b], the opposite of all of [a, b] is any of [not a, not b].
+    function writeGroupElement(group, scope, negated, problems) {
+        const negateChildren = (group.match === 'none') !== negated;
+        const isOr = (group.match === 'any') !== negated;
+        const children = group.children.map(child => writeNodeElement(child, scope, negateChildren, problems)).filter(Boolean);
 
-        if (parts.length === 0) {
+        if (children.length === 0) {
             return null;
         }
 
-        const text = parts.join(` ${joinWord(group.match)} `);
-
-        if (group.match === 'none') {
-            // a group is already between parentheses
-            const isWrapped = parts.length === 1 && group.children.filter(child => child.kind === 'group').length === 1 && text.startsWith('(');
-            return isWrapped ? `not ${text}` : `not (${text})`;
+        // a filter of only a filter is that filter
+        if (children.length === 1 && children[0].name === 'filter') {
+            return children[0];
         }
 
-        return parts.length > 1 && parentMatch != null ? `(${text})` : text;
+        return xmlElement('filter', { type: isOr ? 'or' : 'and' }, children);
     }
 
-    function writeNode(node, scope, parentMatch, problems) {
+    function writeNodeElement(node, scope, negated, problems) {
         switch (node.kind) {
-            case 'group':
-                return writeGroup(node, { ...scope, table: findNodeTables.get(node) ?? scope.table }, parentMatch, problems);
             case 'condition':
-                return writeCondition(node, scope, problems);
+                return writeConditionElement(node, scope, negated, problems);
+            case 'group':
+                return writeGroupElement(node, { table: findNodeTables.get(node) ?? scope.table }, negated, problems);
             case 'lookup':
-                return writeLookup(node, scope, parentMatch, problems);
+                return writeLookupElement(node, scope, negated, problems);
             case 'related':
-                return writeRelated(node, scope, problems);
+                return writeRelatedElement(node, scope, negated, problems);
         }
         return null;
     }
 
-    // The conditions on a lookup become paths, e.g. primarycontactid/fullname eq 'x'. When they are joined the same
-    // way as the group they are in, they are written as part of it, so reading the filter back gives the same lookup.
-    function writeLookup(node, scope, parentMatch, problems) {
-        const innerScope = { table: findNodeTables.get(node) ?? null, prefix: scope.prefix + node.navigation + '/', variables: scope.variables, inLookup: true };
-
-        if (node.match !== 'none' && parentMatch != null && joinWord(node.match) === joinWord(parentMatch)) {
-            return node.children.flatMap(child => writeNode(child, innerScope, node.match, problems) ?? []).filter(Boolean);
-        }
-
-        return writeGroup(node, innerScope, parentMatch, problems);
-    }
-
-    // e.g. contact_customer_accounts/any(c:c/jobtitle eq 'x'), with a variable which is not used by a lambda around it
-    function writeRelated(node, scope, problems) {
+    // conditions on the row a lookup points to: <link-entity link-type="any"> in the filter, 'not any' for its opposite
+    function writeLookupElement(node, scope, negated, problems) {
+        const lookup = scope.table?.lookupByNavigation.get(node.navigation);
         const table = findNodeTables.get(node) ?? null;
-        const base = (table?.logicalName ?? node.navigation).charAt(0).toLowerCase();
-        let variable = /^[a-z]$/.test(base) ? base : 'r';
 
-        for (let i = 2; scope.variables.includes(variable); i++) {
-            variable = base + i;
+        if (!lookup) {
+            problems.push(`${node.navigation} is not a lookup of ${scope.table?.logicalName ?? 'this table'}`);
+            return null;
         }
 
-        const innerScope = { table, prefix: variable + '/', variables: [...scope.variables, variable] };
-        const body = writeGroup({ ...node, kind: 'group' }, innerScope, null, problems);
-        const path = scope.prefix + node.navigation;
+        const filter = writeGroupElement(node, { table }, false, problems);
 
-        if (node.quantifier === 'all') {
-            if (!body) {
-                problems.push(`${node.navigation}: add a condition which all related rows match`);
-                return null;
-            }
-            return `${path}/all(${variable}:${body})`;
+        return xmlElement('link-entity', {
+            name: lookup.table,
+            from: lookup.targetAttribute ?? table?.primaryIdAttribute,
+            to: lookup.column,
+            'link-type': negated ? 'not any' : 'any'
+        }, [filter]);
+    }
+
+    // Conditions on related rows. The FetchXML link types: any, not any, and all, which means:
+    // related rows exist, and none of them match the filter. So 'all related rows match' is written with the opposite filter.
+    function writeRelatedElement(node, scope, negated, problems) {
+        const relationship = scope.table?.collectionByNavigation.get(node.navigation);
+        const table = findNodeTables.get(node) ?? null;
+
+        if (!relationship) {
+            problems.push(`${node.navigation} is not a relationship of ${scope.table?.logicalName ?? 'this table'}`);
+            return null;
         }
 
-        const any = body ? `${path}/any(${variable}:${body})` : `${path}/any()`;
+        const label = describeRelationship(relationship);
+        const quantifier = negated ? { any: 'none', none: 'any', all: 'not all' }[node.quantifier] : node.quantifier;
+        const link = (linkType, filter) => writeRelatedLink(relationship, scope.table, table, linkType, filter);
 
-        return node.quantifier === 'none' ? `not ${any}` : any;
+        if (quantifier === 'any' || quantifier === 'none') {
+            return link(quantifier === 'any' ? 'any' : 'not any', writeGroupElement(node, { table }, false, problems));
+        }
+
+        const oppositeFilter = writeGroupElement(node, { table }, true, problems);
+
+        if (!oppositeFilter) {
+            problems.push(`${label}: add the conditions all related rows match`);
+            return null;
+        }
+
+        if (relationship.manyToMany) {
+            problems.push(`${label}: 'all related rows match' is not available for a many-to-many relationship`);
+            return null;
+        }
+
+        // not all of them match: there are no related rows, or one which does not match
+        return quantifier === 'all'
+            ? link('all', oppositeFilter)
+            : xmlElement('filter', { type: 'or' }, [link('not any', null), link('any', oppositeFilter)]);
     }
 
-    // the property of a column in a filter, select or sort: lookups are filtered on as _name_value.
-    // Without the metadata of the table, isLookup says what the column was read as.
-    function columnProperty(name, column, isLookup = false) {
-        return column?.type === 'lookup' || (column == null && isLookup) ? `_${name}_value` : name;
+    function writeRelatedLink(relationship, parentTable, table, linkType, filter) {
+        if (relationship.manyToMany) {
+            return xmlElement('link-entity', { name: relationship.intersect, from: relationship.intersectFrom, to: parentTable.primaryIdAttribute, 'link-type': linkType, intersect: 'true' }, [
+                xmlElement('link-entity', { name: relationship.table, from: table?.primaryIdAttribute ?? relationship.table + 'id', to: relationship.intersectTo }, [filter])
+            ]);
+        }
+
+        return xmlElement('link-entity', { name: relationship.table, from: relationship.column, to: relationship.parentAttribute ?? parentTable.primaryIdAttribute, 'link-type': linkType }, [filter]);
     }
 
-    function writeCondition(node, scope, problems) {
+    // e.g. 'contact via parentcustomerid', or 'systemuser via teammembership'
+    function describeRelationship(relationship) {
+        return `${relationship.table} via ${relationship.column ?? relationship.intersect}`;
+    }
+
+    function writeConditionElement(node, scope, negated, problems) {
         const column = scope.table?.columns.get(node.column);
         const type = column?.type ?? node.literalType ?? 'text';
-        const { operator } = node;
-        const property = scope.prefix + columnProperty(node.column, column, node.lookupProperty);
-        const label = `${node.column} ${operatorLabel(operator, type)}`;
-        const problem = message => problems.push(`${label}: ${message}`);
-        const kind = findValueKind(operator);
+        const problem = message => problems.push(`${node.column} ${operatorLabel(node.operator, type)}: ${message}`);
+        let operator = node.operator;
 
-        if (operator === 'null' || operator === 'notnull') {
-            return `${property} ${operator === 'null' ? 'eq' : 'ne'} null`;
-        }
+        if (negated) {
+            operator = oppositeOperators.get(node.operator);
 
-        if (isFunctionOperator(operator)) {
-            const parameters = [`PropertyName='${node.column}'`];
-
-            if (kind === 'one') {
-                parameters.push(`PropertyValue=${quote(checkValue(type, node.value, problem))}`);
-            } else if (kind === 'x') {
-                if (!/^\d+$/.test((node.value ?? '').trim())) {
-                    problem('needs a whole number');
-                }
-                parameters.push(`PropertyValue=${(node.value ?? '').trim()}`);
-            } else if (kind === 'two' || kind === 'list') {
-                const values = (node.values ?? []).map(v => checkValue(type === 'choices' ? 'choice' : type, v, problem));
-
-                if (kind === 'two' && values.length !== 2) {
-                    problem('needs two values');
-                } else if (values.length === 0) {
-                    problem('needs at least one value');
-                }
-                parameters.push(`PropertyValues=[${values.map(quote).join(',')}]`);
+            if (!operator) {
+                problem(`cannot be in a group of which none match: FetchXML has no opposite of ${node.operator}`);
+                return null;
             }
-
-            return `Microsoft.Dynamics.CRM.${operator}(${parameters.join(',')})`;
         }
 
-        const textFunction = operator.replace(/^not/, '');
-        if (textFunctions.includes(textFunction)) {
-            if (!node.value) {
-                problem('needs a value');
-            }
-            const text = `${textFunction}(${property},${quote(node.value ?? '')})`;
-            return operator.startsWith('not') ? `not ${text}` : text;
-        }
+        const attributes = { attribute: node.column, operator: likeOperators[operator] ?? operator };
+        const children = [];
+        const kind = findValueKind(node.operator, node);
+        const isKnown = knownOperators.has(node.operator);
 
-        // a column of the same row, e.g. modifiedon gt createdon
         if (node.valueColumn != null) {
+            // a column of the same row, e.g. modifiedon gt createdon
             if (!node.valueColumn) {
                 problem('needs a column to compare with');
             }
-            return `${property} ${operator} ${scope.prefix}${columnProperty(node.valueColumn, scope.table?.columns.get(node.valueColumn), node.valueLookupProperty)}`;
+            attributes.valueof = node.valueColumn;
+        } else if (kind === 'one') {
+            let value = isKnown ? checkValue(type, node.value, problem) : node.value;
+
+            if (wildcardOperators.includes(operator)) {
+                value = escapeWildcards(value);
+            }
+            if (likeOperators[operator]) {
+                value = `%${value}%`;
+            }
+            attributes.value = value;
+
+            // the name of the row a lookup points to, as Advanced Find writes it
+            if (type === 'lookup' && node.valueName) {
+                attributes.uiname = node.valueName;
+                attributes.uitype = node.valueTable ?? (column?.targets.length === 1 ? column.targets[0] : null);
+            }
+        } else if (kind === 'x') {
+            const value = String(node.value ?? '').trim();
+            if (!/^\d+$/.test(value)) {
+                problem('needs a whole number');
+            }
+            attributes.value = value;
+        } else if (kind === 'two' || kind === 'list') {
+            const values = (node.values ?? []).map(v => isKnown ? checkValue(type === 'choices' ? 'choice' : type, v, problem) : v);
+
+            if (kind === 'two' && values.length !== 2) {
+                problem('needs two values');
+            } else if (values.length === 0) {
+                problem('needs at least one value');
+            }
+            children.push(...values.map(value => xmlElement('value', {}, [], value)));
         }
 
-        return `${property} ${operator} ${writeLiteral(type, node.value, problem)}`;
-    }
-
-    function quote(text) {
-        return `'${String(text).replaceAll(`'`, `''`)}'`;
+        return xmlElement('condition', attributes, children);
     }
 
     // checks a value for the type of its column, returns it trimmed (text as is)
@@ -3123,21 +3281,319 @@
             problem('needs the number of a choice');
         } else if ((type === 'lookup' || type === 'id') && !guidPattern.test(stripBraces(text))) {
             problem('needs an id');
-        } else if (type === 'boolean' && text !== 'true' && text !== 'false') {
-            problem('needs true or false');
+        } else if (type === 'boolean' && text !== '0' && text !== '1') {
+            problem('needs 0 or 1');
         }
 
         return type === 'lookup' || type === 'id' ? stripBraces(text) : text;
     }
 
-    function writeLiteral(type, value, problem) {
-        const text = checkValue(type, value, problem);
-        return type === 'text' ? quote(text) : text;
+    // ---------------------------------------------------------------------
+    // Find: reading FetchXML
+    // ---------------------------------------------------------------------
+
+    // Reads a FetchXML query into find. Throws when it uses something find cannot show, then it is edited as text.
+    // Link-entities which only return columns, e.g. those of a view, are kept as they are.
+    async function readFetch(text, table) {
+        const fetch = parseXml(text).documentElement;
+        const entity = fetch.tagName === 'fetch' ? [...fetch.children].find(child => child.tagName === 'entity') : null;
+
+        if (entity == null) {
+            throw new Error('the FetchXML has no <fetch><entity>');
+        }
+        if (fetch.getAttribute('aggregate') === 'true') {
+            throw new Error('find cannot show a query with aggregates');
+        }
+        if (table && entity.getAttribute('name') !== table.logicalName) {
+            throw new Error(`the FetchXML queries ${entity.getAttribute('name')}, this page shows ${table.logicalName}`);
+        }
+
+        const query = { columns: [], sort: [], rows: '', count: false, fetchAttributes: {}, kept: [] };
+
+        for (const { name, value } of fetch.attributes) {
+            if (name === 'count' || name === 'top') {
+                query.rows = value; // a page of this size is the same rows as top, and it can be followed by the next page
+            } else if (name === 'returntotalrecordcount') {
+                query.count = value === 'true';
+            } else if (name !== 'page' && name !== 'paging-cookie') {
+                query.fetchAttributes[name] = value;
+            }
+        }
+
+        let filter = null;
+        const joins = [];
+
+        for (const child of entity.children) {
+            switch (child.tagName) {
+                case 'attribute':
+                    if (child.attributes.length !== 1 || !child.getAttribute('name')) {
+                        throw new Error('find cannot show columns with an alias or an aggregate');
+                    }
+                    query.columns.push(child.getAttribute('name'));
+                    break;
+                case 'all-attributes':
+                    break;
+                case 'order':
+                    if (!child.getAttribute('attribute') || child.getAttribute('alias')) {
+                        throw new Error('find cannot show a sort on an alias');
+                    }
+                    query.sort.push({ column: child.getAttribute('attribute'), direction: child.getAttribute('descending') === 'true' ? 'desc' : 'asc' });
+                    break;
+                case 'filter':
+                    filter = await readFilterElement(child, table);
+                    break;
+                case 'link-entity': {
+                    const node = await readJoin(child, table);
+                    if (node) {
+                        joins.push(node);
+                    } else {
+                        query.kept.push(fromDomElement(child));
+                    }
+                    break;
+                }
+                default:
+                    throw new Error(`find cannot show <${child.tagName}>`);
+            }
+        }
+
+        // an inner join with a filter also has to match, next to the filter of the table
+        filter ??= newGroup('all');
+        query.filter = joins.length === 0 ? filter
+            : filter.match === 'all' ? newGroup('all', [...filter.children, ...joins])
+                : newGroup('all', [filter, ...joins]);
+
+        return query;
+    }
+
+    // A link-entity of the table outside the filter: an inner join with conditions is read as conditions on a lookup
+    // or on related rows. Returns null for a join which only returns columns, e.g. an outer join in a view, which is kept.
+    async function readJoin(element, table) {
+        const linkType = element.getAttribute('link-type') ?? 'inner';
+        const hasFilter = element.getElementsByTagName('filter').length > 0;
+        const hasColumns = element.querySelector('attribute, all-attributes, order') != null;
+
+        if (linkType === 'outer' || !hasFilter) {
+            return null;
+        }
+        if (hasColumns) {
+            throw new Error(`find cannot show a link-entity ${element.getAttribute('name')} with both columns and conditions`);
+        }
+
+        return readLink(element, table);
+    }
+
+    function newGroup(match, children = []) {
+        return { kind: 'group', match, children };
+    }
+
+    async function readFilterElement(element, table) {
+        const children = [];
+
+        for (const child of element.children) {
+            if (child.tagName === 'condition') {
+                children.push(readCondition(child, table));
+            } else if (child.tagName === 'filter') {
+                children.push(await readFilterElement(child, table));
+            } else if (child.tagName === 'link-entity') {
+                children.push(await readLink(child, table));
+            } else {
+                throw new Error(`find cannot show <${child.tagName}> in a filter`);
+            }
+        }
+
+        return newGroup(element.getAttribute('type') === 'or' ? 'any' : 'all', children);
+    }
+
+    // What a link type means for the related rows. Inner joins (and their variants) have at least one matching row,
+    // 'not all' is the same as any, see the FetchXML documentation.
+    const linkQuantifiers = { 'any': 'any', 'not any': 'none', 'all': 'all', 'not all': 'any', 'inner': 'any', 'exists': 'any', 'in': 'any', 'matchfirstrowusingcrossapply': 'any' };
+
+    // a link-entity as conditions on the row a lookup points to, or on related rows
+    async function readLink(element, table) {
+        const name = element.getAttribute('name');
+        const from = element.getAttribute('from');
+        const to = element.getAttribute('to');
+        const quantifier = linkQuantifiers[element.getAttribute('link-type') ?? 'inner'];
+
+        if (quantifier == null) {
+            throw new Error(`find cannot show a link-entity ${name} with link-type ${element.getAttribute('link-type')} here`);
+        }
+
+        const lookup = table?.lookups.find(l => l.table === name && l.column === to && (!from || from === l.targetAttribute));
+        const collection = lookup ? null : table?.collections.find(c => !c.manyToMany && c.table === name && c.column === from && (!to || to === c.parentAttribute));
+        const manyToMany = lookup || collection ? null : table?.collections.find(c => c.manyToMany && c.intersect === name && (!from || from === c.intersectFrom));
+        const relationship = lookup ?? collection ?? manyToMany;
+
+        if (relationship == null) {
+            throw new Error(`find does not know the relationship of link-entity ${name} (from ${from}, to ${to})`);
+        }
+
+        // many to many: the conditions are on the table behind the intersect table
+        let content = element;
+        if (manyToMany) {
+            const links = [...element.children].filter(child => child.tagName === 'link-entity');
+            if (links.length !== 1 || links[0].getAttribute('name') !== manyToMany.table || [...element.children].some(child => child.tagName === 'filter')) {
+                throw new Error(`find cannot show this link-entity ${name}`);
+            }
+            content = links[0];
+        }
+
+        const relatedTable = await retrieveFindTable(relationship.table).catch(() => null);
+        let group = await readLinkContent(content, relatedTable);
+
+        // 'all' is: related rows exist, and none of them match its filter. So all of them match the opposite of it.
+        if (quantifier === 'all') {
+            group = negateGroup(group);
+
+            if (group == null) {
+                throw new Error(`find cannot show the link-entity ${name} with link-type all: FetchXML has no opposite of its filter`);
+            }
+        }
+
+        if (lookup) {
+            const node = { kind: 'lookup', navigation: lookup.navigation, match: group.match, children: group.children };
+            return quantifier === 'none' ? newGroup('none', [node]) : node;
+        }
+
+        return { kind: 'related', navigation: relationship.navigation, quantifier, match: group.match, children: group.children };
+    }
+
+    // the conditions of a link-entity: its filter, and the link-entities inside it which have to match as well
+    async function readLinkContent(element, table) {
+        let group = newGroup('all');
+        const joins = [];
+
+        for (const child of element.children) {
+            if (child.tagName === 'filter') {
+                group = await readFilterElement(child, table);
+            } else if (child.tagName === 'link-entity') {
+                joins.push(await readLink(child, table));
+            } else {
+                throw new Error(`find cannot show <${child.tagName}> in the link-entity ${element.getAttribute('name')}`);
+            }
+        }
+
+        if (joins.length === 0) {
+            return group;
+        }
+
+        return group.match === 'all' ? newGroup('all', [...group.children, ...joins]) : newGroup('all', [group, ...joins]);
+    }
+
+    function readCondition(element, table) {
+        if (element.getAttribute('entityname')) {
+            throw new Error(`find cannot show a condition on the link-entity ${element.getAttribute('entityname')} outside of it`);
+        }
+
+        const valueColumn = element.getAttribute('valueof');
+        if (valueColumn?.includes('.')) {
+            throw new Error(`find cannot compare with the column ${valueColumn} of another table`);
+        }
+
+        const column = table?.columns.get(element.getAttribute('attribute'));
+        const node = {
+            kind: 'condition',
+            column: element.getAttribute('attribute'),
+            operator: element.getAttribute('operator'),
+            value: element.getAttribute('value') ?? '',
+            values: [...element.children].filter(child => child.tagName === 'value').map(child => child.textContent),
+            valueColumn,
+            valueName: element.getAttribute('uiname'),
+            valueTable: element.getAttribute('uitype'),
+        };
+
+        if (!node.column || !node.operator) {
+            throw new Error('find cannot show a condition without an attribute and an operator');
+        }
+
+        const { operator, value } = node;
+
+        // like '%text%' is 'contains text'. A value with other wildcards stays a like
+        const inner = /^%(.*)%$/s.exec(value);
+        if ((operator === 'like' || operator === 'not-like') && inner && !hasWildcards(inner[1])) {
+            node.operator = operator === 'like' ? 'contains' : 'not-contain';
+            node.value = unescapeWildcards(inner[1]);
+        } else if (wildcardOperators.includes(operator)) {
+            if (!hasWildcards(value)) {
+                node.value = unescapeWildcards(value);
+            } else {
+                // the same pattern as a like, which find does not escape
+                const negate = operator.startsWith('not-');
+                node.operator = negate ? 'not-like' : 'like';
+                node.value = /begin/.test(operator) ? value + '%' : '%' + value;
+            }
+        }
+
+        if (column?.type === 'boolean') {
+            node.value = { true: '1', false: '0' }[node.value] ?? node.value;
+        } else if (column?.type === 'lookup' || column?.type === 'id') {
+            node.value = stripBraces(node.value);
+            node.values = node.values.map(stripBraces);
+        }
+
+        return node;
+    }
+
+    // The opposite of a node: the opposite of all of [a, b] is any of [not a, not b].
+    // Null when FetchXML has no opposite of it, e.g. of a condition on a date this week.
+    function negateNode(node) {
+        switch (node.kind) {
+            case 'condition': {
+                const opposite = oppositeOperators.get(node.operator);
+                return opposite ? { ...node, operator: opposite } : null;
+            }
+            case 'group':
+                return negateGroup(node);
+            case 'related':
+                return node.quantifier === 'all' ? null : { ...node, quantifier: node.quantifier === 'any' ? 'none' : 'any' };
+            default:
+                return null; // a lookup
+        }
+    }
+
+    function negateGroup(group) {
+        if (group.match === 'none') {
+            return newGroup('any', group.children);
+        }
+
+        const children = group.children.map(negateNode);
+
+        return children.every(Boolean) ? newGroup(group.match === 'all' ? 'any' : 'all', children) : null;
     }
 
     // ---------------------------------------------------------------------
-    // Find: reading the filter
+    // Find: reading an OData query
     // ---------------------------------------------------------------------
+
+    // A page with an OData query, e.g. accounts?$filter=..., opens in find with that query, which runs as FetchXML from then on.
+    // The OData functions and the Dataverse query functions become the FetchXML operators which do the same.
+
+    const odataTextFunctions = { contains: 'contains', startswith: 'begins-with', endswith: 'ends-with' };
+    const odataNegatedTextFunctions = { contains: 'not-contain', startswith: 'not-begin-with', endswith: 'not-end-with' };
+    const odataQueryFunctions = {
+        In: 'in', NotIn: 'not-in', Between: 'between', NotBetween: 'not-between', ContainValues: 'contain-values', DoesNotContainValues: 'not-contain-values',
+        On: 'on', OnOrAfter: 'on-or-after', OnOrBefore: 'on-or-before', Last7Days: 'last-seven-days', Next7Days: 'next-seven-days',
+        EqualUserId: 'eq-userid', NotEqualUserId: 'ne-userid', EqualUserTeams: 'eq-userteams', EqualUserOrUserTeams: 'eq-useroruserteams',
+        EqualUserOrUserHierarchy: 'eq-useroruserhierarchy', EqualUserOrUserHierarchyAndTeams: 'eq-useroruserhierarchyandteams',
+        EqualBusinessId: 'eq-businessid', NotEqualBusinessId: 'ne-businessid', EqualUserLanguage: 'eq-userlanguage',
+        Above: 'above', AboveOrEqual: 'eq-or-above', Under: 'under', UnderOrEqual: 'eq-or-under', NotUnder: 'not-under',
+    };
+
+    // e.g. Microsoft.Dynamics.CRM.LastXDays => last-x-days, OlderThanXMonths => olderthan-x-months, ThisWeek => this-week
+    function odataFunctionOperator(name) {
+        const known = Object.keys(odataQueryFunctions).find(key => key.toLowerCase() === name.toLowerCase());
+        const operator = known ? odataQueryFunctions[known] : name
+            .replace(/^OlderThan/i, 'Olderthan')
+            .replace(/([a-z])([A-Z])/g, '$1-$2')
+            .replace(/X([A-Z])/g, 'x-$1')
+            .toLowerCase();
+
+        if (!knownOperators.has(operator)) {
+            throw new Error(`find does not know the function ${name}`);
+        }
+
+        return operator;
+    }
 
     // literals: strings, guids, dates and numbers. Identifiers include the namespace of the query functions
     const filterTokenPattern = /\s+|([(),\/:\[\]=])|('(?:[^']|'')*')|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![\w-])|(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?)(?![\w-])|(-?\d+(?:\.\d+)?)(?![\w-])|([a-z_][\w.]*)/iy;
@@ -3318,7 +3774,7 @@
             const lower = name.toLowerCase();
             expect('(');
 
-            if (textFunctions.includes(lower)) {
+            if (odataTextFunctions[lower]) {
                 const path = parsePath();
                 expect(',');
                 const value = parseValue();
@@ -3391,10 +3847,6 @@
         return expression;
     }
 
-    function newGroup(match, children = []) {
-        return { kind: 'group', match, children };
-    }
-
     function unwrapParentheses(expression) {
         while (expression.kind === 'paren') {
             expression = expression.item;
@@ -3402,8 +3854,8 @@
         return expression;
     }
 
-    // Reads a $filter into the tree of find. Throws when it uses something find cannot show, then it is edited as text.
-    function readFilter(text) {
+    // Reads a $filter into the tree of find. Throws when it uses something find cannot show.
+    function readODataFilter(text) {
         if (!text.trim()) {
             return newGroup('all');
         }
@@ -3472,11 +3924,6 @@
         return path.slice(1);
     }
 
-    // _parentcustomerid_value => parentcustomerid
-    function stripLookupProperty(name) {
-        return /^_.+_value$/.test(name) ? lookupFieldName(name) : name;
-    }
-
     // a path through lookups, e.g. primarycontactid/createdby/fullname, becomes a lookup in a lookup with the condition.
     // They take the match of the group they are in, so their conditions are joined the same way as before.
     function wrapInLookups(navigations, node, parentMatch) {
@@ -3497,7 +3944,7 @@
                 if (operator !== 'eq' && operator !== 'ne') {
                     throw new Error(`find does not understand '${operator} null'`);
                 }
-                node.operator = operator === 'eq' ? 'null' : 'notnull';
+                node.operator = operator === 'eq' ? 'null' : 'not-null';
             } else if (value.kind === 'column') {
                 const valuePath = stripVariable(value.path, variables);
                 const columnPath = stripVariable(path, variables);
@@ -3506,24 +3953,21 @@
                 }
                 node.operator = operator;
                 node.valueColumn = stripLookupProperty(valuePath[valuePath.length - 1]);
-                node.valueLookupProperty = valuePath[valuePath.length - 1] !== node.valueColumn;
             } else {
                 node.operator = operator;
-                node.value = value.value;
+                // yes or no is 1 or 0 in FetchXML
+                node.value = value.literalType === 'boolean' ? (value.value === 'true' ? '1' : '0') : value.value;
                 node.literalType = value.literalType;
             }
         } else if (expression.kind === 'textFunction') {
             path = expression.path;
-            node.operator = (expression.negate ? 'not' : '') + expression.name;
+            node.operator = (expression.negate ? odataNegatedTextFunctions : odataTextFunctions)[expression.name];
             node.value = expression.value;
             node.literalType = 'text';
         } else if (expression.kind === 'queryFunction') {
-            const name = findFunctions.find(f => f.toLowerCase() === expression.name.toLowerCase());
+            const name = odataFunctionOperator(expression.name);
             const { PropertyName: propertyName, PropertyValue: propertyValue, PropertyValues: propertyValues } = expression.parameters;
 
-            if (!name) {
-                throw new Error(`find does not know the function ${expression.name}`);
-            }
             if (typeof propertyName !== 'string' || propertyName.includes('/') || variables.length) {
                 throw new Error(`find can only use ${name} on a column of the table itself`);
             }
@@ -3543,7 +3987,6 @@
 
         path = expression.kind === 'queryFunction' ? path : stripVariable(path, variables);
         node.column = stripLookupProperty(path[path.length - 1]);
-        node.lookupProperty = node.column !== path[path.length - 1];
 
         return wrapInLookups(path.slice(0, -1), node, parentMatch);
     }
@@ -3610,9 +4053,6 @@
     }
 
     // the parameters find edits, the others are sent unchanged, except those of paging and views
-    const findParameters = ['$filter', '$select', '$orderby', '$top', '$count'];
-    const droppedParameters = ['$skiptoken', 'savedQuery', 'userQuery', 'fetchXml'];
-
     function splitList(text) {
         return text.split(',').map(part => part.trim()).filter(Boolean);
     }
@@ -3636,7 +4076,13 @@
         }
     }
 
-    // the query of the page as find edits it
+    // e.g. 'the FetchXML is not valid XML' => 'The FetchXML is not valid XML'
+    function sentence(text) {
+        return text.charAt(0).toUpperCase() + text.slice(1);
+    }
+
+    // The query of the page as find edits it: a FetchXML query, the query of a view, or an OData query.
+    // A query find cannot show is edited as FetchXML.
     async function createFind(pluralName, logicalName) {
         const parameters = readQueryParameters(window.location.search);
         const get = key => parameters.find(([k]) => k === key)?.[1];
@@ -3649,81 +4095,115 @@
             notes.push(`The columns of ${logicalName} could not be loaded: ${error.message ?? error}`);
         }
 
-        const filterText = get('$filter') ?? '';
-        let filter = recallFilter(pluralName, filterText);
-        let textMode = false;
-
-        if (filter == null) {
-            try {
-                filter = readFilter(filterText);
-            } catch (error) {
-                filter = newGroup('all');
-                textMode = true;
-                notes.push(`${error.message}, so the filter is edited as text.`);
-            }
-        }
-
-        await resolveFindTables(filter, table);
-
-        if (['savedQuery', 'userQuery', 'fetchXml'].some(key => get(key) != null)) {
-            notes.push('This page shows a view or FetchXML, which find cannot load yet, so find starts with an empty query.');
-        }
-
-        return {
+        const find = {
             open: false,
             pluralName,
             logicalName,
             table,
-            filter,
-            textMode,
-            filterText,
-            columns: splitList(get('$select') ?? ''),
-            sort: splitList(get('$orderby') ?? '').map(part => {
-                const [column, direction] = part.split(/\s+/);
-                return { column, direction: direction?.toLowerCase() === 'desc' ? 'desc' : 'asc' };
-            }),
-            top: get('$top') ?? '',
-            count: get('$count') === 'true',
-            passthrough: parameters.filter(([key]) => !findParameters.includes(key) && !droppedParameters.includes(key)),
+            filter: newGroup('all'),
+            columns: [],
+            sort: [],
+            rows: '',
+            count: false,
+            fetchAttributes: {}, // e.g. distinct, kept as they are
+            kept: [], // link-entities which only return columns, kept as they are
+            textMode: false,
+            fetchText: '',
             notes,
             showProblems: false,
         };
+
+        let fetchText = get('fetchXml');
+        const savedQuery = get('savedQuery');
+        const userQuery = get('userQuery');
+
+        if (fetchText == null && (savedQuery ?? userQuery) != null) {
+            const view = await retrieveView(savedQuery != null ? 'savedqueries' : 'userqueries', savedQuery ?? userQuery);
+
+            if (view?.fetchxml) {
+                fetchText = view.fetchxml;
+                notes.push(`The query of the view ${view.name}.`);
+            } else {
+                notes.push(`The query of this view could not be loaded${view?.error ? ': ' + view.error : ''}, so find starts with an empty query.`);
+            }
+        }
+
+        if (fetchText != null) {
+            try {
+                Object.assign(find, await readFetch(fetchText, table));
+                find.filter = recallFilter(pluralName, fetchText) ?? find.filter;
+            } catch (error) {
+                find.textMode = true;
+                find.fetchText = fetchText;
+                notes.push(`${sentence(error.message)}, so the query is edited as FetchXML.`);
+            }
+        } else {
+            readODataQuery(find, parameters);
+        }
+
+        await resolveFindTables(find.filter, table);
+
+        return find;
     }
 
-    // the query to run: its parameters, the filter as text and the problems which keep it from running
+    // the FetchXML of a view, or the error why it could not be loaded
+    async function retrieveView(entitySetName, id) {
+        if (!guidPattern.test(stripBraces(id))) {
+            return null;
+        }
+
+        const json = await odataFetch(`${apiUrl}${entitySetName}(${stripBraces(id)})?$select=fetchxml,name`, false);
+
+        return json.error ? { error: json.error.message } : json;
+    }
+
+    // An OData query: its $filter, $select, $orderby, $top and $count, which find runs as FetchXML from now on
+    function readODataQuery(find, parameters) {
+        const get = key => parameters.find(([k]) => k === key)?.[1];
+        const filterText = get('$filter') ?? '';
+
+        try {
+            find.filter = readODataFilter(filterText);
+        } catch (error) {
+            find.notes.push(`${sentence(error.message)}, so find starts without the $filter of this page: ${filterText}`);
+        }
+
+        find.columns = splitList(get('$select') ?? '').map(stripLookupProperty);
+        find.sort = splitList(get('$orderby') ?? '').map(part => {
+            const [column, direction] = part.split(/\s+/);
+            return { column: stripLookupProperty(column), direction: direction?.toLowerCase() === 'desc' ? 'desc' : 'asc' };
+        });
+        find.rows = get('$top') ?? '';
+        find.count = get('$count') === 'true';
+
+        const ignored = parameters.map(([key]) => key).filter(key => !['$filter', '$select', '$orderby', '$top', '$count', '$skiptoken'].includes(key));
+        if (ignored.length) {
+            find.notes.push(`Find runs FetchXML, so ${ignored.join(', ')} of this page is left out.`);
+        }
+    }
+
+    // the query to run: the FetchXML compact for the url and indented to read, and the problems which keep it from running
     function buildFindQuery(find) {
-        const { text: filterText, problems } = find.textMode ? { text: find.filterText.trim(), problems: [] } : writeFilter(find.filter);
-        const columnOf = name => find.table?.columns.get(name);
-        const parameters = [];
+        let compact, pretty, problems;
 
-        if (find.columns.length) {
-            parameters.push(['$select', find.columns.map(name => columnProperty(name, columnOf(name))).join(',')]);
+        if (find.textMode) {
+            pretty = find.fetchText.trim();
+            compact = pretty.replace(/>\s+</g, '><');
+            problems = pretty ? [] : ['The FetchXML is empty.'];
+        } else {
+            const written = writeFetch(find);
+            compact = renderXml(written.element);
+            pretty = renderXml(written.element, true);
+            problems = written.problems;
         }
 
-        if (filterText) {
-            parameters.push(['$filter', filterText]);
+        const url = buildQueryUrl(find.pluralName, [['fetchXml', compact]]);
+
+        if (url.length > maxUrlLength) {
+            problems.push(`The url of this query is ${url.length} characters, the Web API accepts up to ${maxUrlLength}.`);
         }
 
-        const sort = find.sort.filter(s => s.column);
-        if (sort.length) {
-            parameters.push(['$orderby', sort.map(s => `${columnProperty(s.column, columnOf(s.column))} ${s.direction}`).join(',')]);
-        }
-
-        const top = String(find.top ?? '').trim();
-        if (top) {
-            if (!/^\d+$/.test(top) || top === '0') {
-                problems.push('top: needs a whole number');
-            }
-            parameters.push(['$top', top]);
-        }
-
-        if (find.count) {
-            parameters.push(['$count', 'true']);
-        }
-
-        parameters.push(...find.passthrough);
-
-        return { parameters, filterText, problems, url: buildQueryUrl(find.pluralName, parameters) };
+        return { compact, pretty, url, problems };
     }
 
     function runFind() {
@@ -3737,7 +4217,7 @@
         }
 
         if (!find.textMode) {
-            rememberFilter(find.pluralName, query.filterText, stripFindState(find.filter));
+            rememberFilter(find.pluralName, query.compact, stripFindState(find.filter));
         }
 
         const url = query.url + findHash;
@@ -3816,28 +4296,28 @@
         }
 
         const focusTargets = [];
-        const rootScope = { table: find.table, allowFunctions: true, allowLookups: true, allowCollections: true, focusTargets };
+        const rootScope = { table: find.table, focusTargets };
 
-        const filterHeading = el('div', { className: 'findHeading' },
-            el('b', {}, 'Filter'),
+        const heading = el('div', { className: 'findHeading' },
+            el('b', {}, find.textMode ? 'FetchXML' : 'Filter'),
             find.textMode ? null : createMatchSelect(find.filter, 'the filter'),
             el('span', { className: 'findHeadingActions actions' },
                 find.textMode
                     ? actionLink('edit as conditions', () => switchToConditions())
-                    : actionLink('edit as text', () => switchToText()),
+                    : actionLink('edit as FetchXML', () => switchToText()),
                 find.textMode ? null : actionLink('clear', () => {
                     find.filter = newGroup('all');
                     findNodeTables.set(find.filter, find.table);
                     renderFind();
                 })));
 
-        const filterColumn = el('div', { className: 'findFilter' },
-            filterHeading,
+        const main = el('div', { className: 'findFilter' },
+            heading,
             find.notes.map(note => el('div', { className: 'findNote muted' }, note)),
-            find.textMode ? createFilterTextEditor(find) : renderFindChildren(find.filter, rootScope));
+            find.textMode ? createFetchTextEditor(find) : renderFindChildren(find.filter, rootScope));
 
         slot.replaceChildren(el('div', { className: 'findSection', on: { keydown: onFindKeyDown } },
-            filterColumn,
+            main,
             createFindOptions(find)));
 
         updateFindRequest();
@@ -3845,40 +4325,40 @@
         focusTargets[0]?.focus();
     }
 
+    // the whole query as FetchXML text, e.g. to paste a query
     function switchToText() {
         const find = state.find;
-        find.filterText = writeFilter(find.filter).text;
+        find.fetchText = buildFindQuery(find).pretty;
         find.textMode = true;
         renderFind();
     }
 
     async function switchToConditions() {
         const find = state.find;
+        const isTextNote = note => note.endsWith('so the query is edited as FetchXML.');
 
         try {
-            const filter = readFilter(find.filterText);
-            await resolveFindTables(filter, find.table);
+            const query = await readFetch(find.fetchText, find.table);
+            await resolveFindTables(query.filter, find.table);
 
-            find.filter = filter;
-            find.textMode = false;
-            find.notes = find.notes.filter(note => !note.endsWith('so the filter is edited as text.'));
+            Object.assign(find, query, { textMode: false, notes: find.notes.filter(note => !isTextNote(note)) });
         } catch (error) {
-            find.notes = [...find.notes.filter(note => !note.endsWith('so the filter is edited as text.')), `${error.message}, so the filter is edited as text.`];
+            find.notes = [...find.notes.filter(note => !isTextNote(note)), `${sentence(error.message)}, so the query is edited as FetchXML.`];
         }
 
         renderFind();
     }
 
-    function createFilterTextEditor(find) {
+    function createFetchTextEditor(find) {
         return el('textarea', {
             className: 'findText',
-            ariaLabel: '$filter',
+            ariaLabel: 'FetchXML',
             spellcheck: false,
-            value: find.filterText,
-            placeholder: `e.g. statecode eq 0 and contains(name,'contoso')`,
+            value: find.fetchText,
+            placeholder: `<fetch>\n  <entity name="${find.logicalName}">\n    ...`,
             on: {
                 input: (e) => {
-                    find.filterText = e.target.value;
+                    find.fetchText = e.target.value;
                     updateFindRequest();
                 }
             }
@@ -3969,18 +4449,19 @@
                 return renderFindBlock(join, [createMatchSelect(node, 'this group')], remove, renderFindChildren(node, { ...scope, table: childScope.table ?? scope.table }));
 
             case 'lookup': {
-                const target = childScope.table?.logicalName ?? scope.table?.lookupByNavigation.get(node.navigation)?.table;
+                // e.g. 'primarycontactid → contact'
+                const lookup = scope.table?.lookupByNavigation.get(node.navigation);
                 const heading = [
-                    el('b', {}, node.navigation),
-                    createMuted(target ? '→ ' + target : scope.table ? `is not a lookup of ${scope.table.logicalName}` : ''),
+                    el('b', { title: node.navigation }, lookup?.column ?? node.navigation),
+                    createMuted(lookup ? '→ ' + lookup.table : scope.table ? `is not a lookup of ${scope.table.logicalName}` : ''),
                     node.children.length > 1 ? createMatchSelect(node, node.navigation) : null
                 ];
-                // the query functions and related rows cannot be used through a lookup
-                return renderFindBlock(join, heading, remove, renderFindChildren(node, { ...childScope, allowFunctions: false, allowCollections: false }));
+                return renderFindBlock(join, heading, remove, renderFindChildren(node, childScope));
             }
 
             case 'related': {
-                const target = childScope.table?.logicalName ?? scope.table?.collectionByNavigation.get(node.navigation)?.table;
+                // e.g. 'contact via parentcustomerid', the rows of contact whose parentcustomerid is this row
+                const relationship = scope.table?.collectionByNavigation.get(node.navigation);
                 const quantifier = el('select', {
                     className: 'findQuiet',
                     ariaLabel: 'how many rows of ' + node.navigation + ' must match',
@@ -3992,21 +4473,21 @@
                     }
                 },
                     el('option', { value: 'any' }, 'any related row matches'),
-                    el('option', { value: 'all' }, 'all related rows match'),
+                    el('option', { value: 'all', title: 'There is at least one related row, and all of them match' }, 'all related rows match'),
                     el('option', { value: 'none' }, 'no related row matches'));
                 quantifier.value = node.quantifier;
 
                 const heading = [
-                    el('b', {}, node.navigation),
-                    createMuted(target ? '→ ' + target : scope.table ? `is not a relationship of ${scope.table.logicalName}` : ''),
+                    el('b', { title: node.navigation }, relationship?.table ?? node.navigation),
+                    createMuted(relationship ? 'via ' + (relationship.column ?? relationship.intersect) : scope.table ? `is not a relationship of ${scope.table.logicalName}` : ''),
                     quantifier,
                     node.children.length > 1 ? createMatchSelect(node, node.navigation) : null
                 ];
-                const note = node.children.length === 0
-                    ? el('div', { className: 'findNote muted' }, node.quantifier === 'none' ? 'no conditions: rows without any related row' : node.quantifier === 'any' ? 'no conditions: rows with at least one related row' : 'add the conditions all related rows match')
-                    : null;
+                const note = node.quantifier === 'all' ? 'rows with at least one related row, all of which match'
+                    : node.children.length > 0 ? null
+                        : node.quantifier === 'none' ? 'no conditions: rows without any related row' : 'no conditions: rows with at least one related row';
 
-                return renderFindBlock(join, heading, remove, [note, renderFindChildren(node, { ...childScope, allowFunctions: false, allowCollections: true })]);
+                return renderFindBlock(join, heading, remove, [note ? el('div', { className: 'findNote muted' }, note) : null, renderFindChildren(node, childScope)]);
             }
         }
 
@@ -4023,7 +4504,7 @@
     function renderConditionLine(node, scope, join, remove) {
         const column = scope.table?.columns.get(node.column);
         const type = column?.type ?? node.literalType ?? 'text';
-        const operators = findOperatorsFor(type, column, scope);
+        const operators = findOperatorsFor(type, column);
 
         if (!operators.includes(node.operator)) {
             operators.unshift(node.operator);
@@ -4034,10 +4515,10 @@
             ariaLabel: 'operator for ' + node.column,
             on: {
                 change: () => {
-                    const previousKind = findValueKind(node.operator);
+                    const previousKind = findValueKind(node.operator, node);
                     node.operator = operatorSelect.value;
 
-                    if (findValueKind(node.operator) !== previousKind) {
+                    if (findValueKind(node.operator, node) !== previousKind) {
                         node.value = '';
                         node.values = [];
                     }
@@ -4092,7 +4573,7 @@
 
     // the value of a condition, as fits its operator and the type of its column
     function createFindValue(node, column, type, scope) {
-        const kind = findValueKind(node.operator);
+        const kind = findValueKind(node.operator, node);
         const options = column?.optionSet?.Options ?? [];
 
         if (kind === 'none') {
@@ -4173,8 +4654,8 @@
             control.value = node.valueColumn;
         } else if ((type === 'choice' && options.length) || type === 'boolean') {
             const choices = type === 'boolean'
-                ? [{ value: 'false', label: 'false : ' + (column?.optionSet?.FalseOption?.Label?.UserLocalizedLabel?.Label ?? 'false') },
-                   { value: 'true', label: 'true : ' + (column?.optionSet?.TrueOption?.Label?.UserLocalizedLabel?.Label ?? 'true') }]
+                ? [{ value: '0', label: '0 : ' + (column?.optionSet?.FalseOption?.Label?.UserLocalizedLabel?.Label ?? 'false') },
+                   { value: '1', label: '1 : ' + (column?.optionSet?.TrueOption?.Label?.UserLocalizedLabel?.Label ?? 'true') }]
                 : options.map(option => ({ value: String(option.Value), label: optionLabel(option) }));
 
             control = el('select', {
@@ -4190,7 +4671,7 @@
             control.value = node.value;
         } else if (type === 'lookup' && column?.targets.length) {
             control = createFindLookupValue(node, column);
-        } else if (type === 'date' && (!node.value || /^\d{4}-\d{2}-\d{2}$/.test(node.value))) {
+        } else if (type === 'date' && ['on', 'on-or-after', 'on-or-before'].includes(node.operator) && (!node.value || /^\d{4}-\d{2}-\d{2}$/.test(node.value))) {
             control = findInput(node, 'value', { type: 'date' });
         } else {
             control = findInput(node, 'value', { placeholder: type === 'date' ? 'yyyy-mm-dd' : '' });
@@ -4296,24 +4777,24 @@
                 search: [column.name, column.label].join(' ').toLowerCase(),
                 detail: [describeColumn(column), column.hiddenInAdvancedFind ? 'not in advanced find' : null].filter(Boolean).join(' · '),
                 add: () => {
-                    const operators = findOperatorsFor(column.type, column, scope);
+                    const operators = findOperatorsFor(column.type, column);
                     group.children.push({ kind: 'condition', column: column.name, operator: operators[0], value: '', values: [], valueColumn: null, focus: true });
                 }
             }));
 
-            const lookups = scope.allowLookups ? (table?.lookups ?? []).map(lookup => ({
-                name: `${lookup.navigation} → ${lookup.table}`,
-                search: [lookup.navigation, lookup.table, lookup.column].join(' ').toLowerCase(),
+            const lookups = (table?.lookups ?? []).map(lookup => ({
+                name: `${lookup.column} → ${lookup.table}`,
+                search: [lookup.column, lookup.table, lookup.navigation].join(' ').toLowerCase(),
                 detail: `lookup: conditions on the ${lookup.table} it points to`,
                 add: () => addBlock({ kind: 'lookup', navigation: lookup.navigation, match: 'all', children: [] }, lookup.table)
-            })) : [];
+            }));
 
-            const collections = scope.allowCollections ? (table?.collections ?? []).map(collection => ({
-                name: `${collection.navigation} → ${collection.table}`,
-                search: [collection.navigation, collection.table].join(' ').toLowerCase(),
-                detail: 'related rows: any, all or none of them match',
+            const collections = (table?.collections ?? []).map(collection => ({
+                name: describeRelationship(collection),
+                search: [collection.table, collection.column ?? collection.intersect, collection.navigation].join(' ').toLowerCase(),
+                detail: `related rows: any, all or none of them match${collection.manyToMany ? ', many to many' : ''}`,
                 add: () => addBlock({ kind: 'related', navigation: collection.navigation, quantifier: 'any', match: 'all', children: [] }, collection.table)
-            })) : [];
+            }));
 
             const groupItem = {
                 name: 'group',
@@ -4462,18 +4943,43 @@
             [...state.findSlot.querySelectorAll('.findSortLine input')].pop()?.focus();
         });
 
-        const topInput = el('input', {
+        const rowsInput = el('input', {
             className: 'findValue findNarrow',
-            value: find.top,
-            placeholder: 'all',
-            ariaLabel: 'top',
+            value: find.rows,
+            placeholder: '5000',
+            ariaLabel: 'rows per page',
+            title: 'The number of rows on a page, up to 5000. Next page shows the rows after them.',
             on: {
                 input: (e) => {
-                    find.top = e.target.value;
+                    find.rows = e.target.value;
                     updateFindRequest();
                 }
             }
         });
+
+        // link-entities which return columns, e.g. from a view, are kept as they are
+        const keptLines = find.kept.map(link => {
+            const attribute = name => link.attributes.find(([key]) => key === name)?.[1];
+            const columnCount = JSON.stringify(link).match(/"name":"attribute"/g)?.length ?? 0;
+            const remove = el('a', {
+                className: 'findRemove',
+                href: '#',
+                title: 'Leave these columns out',
+                on: {
+                    click: (e) => {
+                        e.preventDefault();
+                        find.kept = find.kept.filter(k => k !== link);
+                        renderFind();
+                    }
+                }
+            }, 'remove');
+
+            return el('div', { className: 'findKeptLine' },
+                el('span', { className: 'findKeptText' }, `${columnCount} ${columnCount === 1 ? 'column' : 'columns'} of ${attribute('name')}`, createMuted(` via ${attribute('to') ?? '?'}${attribute('alias') ? ', as ' + attribute('alias') : ''}`)),
+                remove);
+        });
+
+        const keptAttributes = Object.entries(find.fetchAttributes);
 
         const countCheckbox = el('input', {
             type: 'checkbox',
@@ -4488,24 +4994,33 @@
 
         const copyUrl = actionLink('copy url', (e) => copyFindText(e.target, buildFindQuery(find).url));
         copyUrl.title = 'Copy the url of this query';
-        const copyFilter = actionLink('copy $filter', (e) => copyFindText(e.target, buildFindQuery(find).filterText));
-        copyFilter.title = 'Copy the $filter, e.g. for List rows in Power Automate';
+        const copyFetch = actionLink('copy FetchXML', (e) => copyFindText(e.target, buildFindQuery(find).pretty));
+        copyFetch.title = 'Copy the FetchXML, e.g. for List rows in Power Automate or a plugin';
 
         state.findRequest = el('div', { className: 'findRequest' });
         state.findProblems = el('div', { className: 'findProblems' });
+
+        const requestHeading = el('div', { className: 'findHeading' }, el('b', {}, 'Request'), el('span', { className: 'findHeadingActions actions' }, copyUrl, copyFetch));
+
+        // the FetchXML text is the whole query
+        if (find.textMode) {
+            return el('div', { className: 'findOptions' }, requestHeading, state.findProblems);
+        }
 
         return el('div', { className: 'findOptions' },
             columnNames,
             el('div', { className: 'findHeading' }, el('b', {}, 'Columns')),
             columnsInput,
+            keptLines,
             el('div', { className: 'findHeading' }, el('b', {}, 'Sort')),
             sortLines,
             el('div', { className: 'actions' }, addSortLink),
             el('div', { className: 'findHeading' }, el('b', {}, 'Rows')),
             el('div', { className: 'findRows' },
-                el('label', {}, 'top ', topInput),
+                el('label', {}, 'rows per page ', rowsInput),
                 el('label', {}, countCheckbox, 'count all rows')),
-            el('div', { className: 'findHeading' }, el('b', {}, 'Request'), el('span', { className: 'findHeadingActions actions' }, copyUrl, copyFilter)),
+            keptAttributes.length ? el('div', { className: 'findNote muted' }, 'also kept: ' + keptAttributes.map(([name, value]) => `${name}="${value}"`).join(' ')) : null,
+            requestHeading,
             state.findRequest,
             state.findProblems);
     }
@@ -4520,18 +5035,19 @@
         }
     }
 
-    // the request as it will be sent, a parameter per line, and what keeps it from running
+    // the FetchXML as it will be sent, and what keeps it from running
     function updateFindRequest() {
         const find = state.find;
 
-        if (!state.findRequest || !find) {
+        if (!state.findProblems || !find) {
             return;
         }
 
         const query = buildFindQuery(find);
-        const lines = ['GET ' + find.pluralName, ...query.parameters.map(([key, value], index) => (index === 0 ? '?' : '&') + key + '=' + value)];
 
-        state.findRequest.textContent = lines.join('\n');
+        if (!find.textMode) {
+            state.findRequest.textContent = query.pretty;
+        }
 
         const problems = find.showProblems ? query.problems : [];
         state.findProblems.replaceChildren(...problems.map(problem => el('div', {}, problem)));
@@ -4579,8 +5095,40 @@
         return link;
     }
 
-    // the columns of the table: in the order of $select when there is one, otherwise the primary name first and
-    // the others as in the expanded layout. The primary key only when it is selected, the actions link to the row.
+    // the FetchXML of this page, as a document, or null
+    function readPageFetch() {
+        const text = readQueryParameters(window.location.search).find(([key]) => key === 'fetchXml')?.[1];
+
+        try {
+            return text == null ? null : parseXml(text);
+        } catch {
+            return null;
+        }
+    }
+
+    // Changes the FetchXML of this page, returns the url of the page with it. Null when the FetchXML cannot be read.
+    function changePageFetch(change) {
+        const doc = readPageFetch();
+        const entity = doc?.documentElement.querySelector(':scope > entity');
+
+        if (!entity) {
+            return null;
+        }
+
+        change(doc.documentElement, entity, doc);
+
+        const parameters = readQueryParameters(window.location.search).map(([key, value]) => [key, key === 'fetchXml' ? new XMLSerializer().serializeToString(doc) : value]);
+
+        return buildQueryUrl(resourcePath, parameters) + window.location.hash;
+    }
+
+    // the name of a column in the rows, e.g. a lookup is returned as _primarycontactid_value
+    function columnKey(name, keys) {
+        return keys.has(`_${name}_value`) ? `_${name}_value` : name;
+    }
+
+    // the columns of the table: in the order of the query when it names them, otherwise the primary name first and
+    // the others as in the expanded layout. The primary key only when it is asked for, the actions link to the row.
     function collectTableColumns(records, primaryIdAttribute, primaryNameAttribute) {
         const present = new Set();
 
@@ -4592,26 +5140,92 @@
             }
         }
 
-        const selected = splitList(readQueryParameters(window.location.search).find(([key]) => key === '$select')?.[1] ?? '');
+        const fetch = readPageFetch();
+        const selected = fetch
+            ? [...fetch.querySelectorAll('fetch > entity > attribute')].map(a => columnKey(a.getAttribute('name'), present))
+            : splitList(readQueryParameters(window.location.search).find(([key]) => key === '$select')?.[1] ?? '');
         const rest = sortKeys([...present].filter(key => !selected.includes(key) && key !== primaryIdAttribute));
         const columns = [...selected.filter(key => present.has(key)), ...rest];
 
         return columns.includes(primaryNameAttribute) ? [primaryNameAttribute, ...columns.filter(key => key !== primaryNameAttribute)] : columns;
     }
 
-    // the url of this page sorted by a column, clicking it again reverses the order
+    // the first sort of this page, as the key of the column in the rows
+    function readPageSort(keys) {
+        const fetch = readPageFetch();
+
+        if (fetch) {
+            const order = fetch.querySelector('fetch > entity > order');
+            return order?.getAttribute('attribute') ? { column: columnKey(order.getAttribute('attribute'), keys), direction: order.getAttribute('descending') === 'true' ? 'desc' : 'asc' } : null;
+        }
+
+        const [column, direction] = (readQueryParameters(window.location.search).find(([key]) => key === '$orderby')?.[1] ?? '').split(',')[0].trim().split(/\s+/);
+        return column ? { column, direction: direction?.toLowerCase() === 'desc' ? 'desc' : 'asc' } : null;
+    }
+
+    // the url of this page sorted by a column, clicking it again reverses the order. Null when it cannot be sorted on.
     function createSortHeaderLink(key, label, currentSort) {
         const isCurrent = currentSort?.column === key;
         const direction = isCurrent && currentSort.direction === 'asc' ? 'desc' : 'asc';
-        const parameters = readQueryParameters(window.location.search).filter(([k]) => k !== '$orderby' && k !== '$skiptoken');
+        let href;
 
-        parameters.push(['$orderby', `${key} ${direction}`]);
+        if (readQueryParameters(window.location.search).some(([k]) => k === 'fetchXml')) {
+            // a column of a link-entity, e.g. contact1.fullname, is sorted in the link-entity: not from here
+            href = key.includes('.') ? null : changePageFetch((fetch, entity, doc) => {
+                entity.querySelectorAll(':scope > order').forEach(order => order.remove());
+                fetch.removeAttribute('page');
+                fetch.removeAttribute('paging-cookie');
+
+                const order = doc.createElement('order');
+                order.setAttribute('attribute', stripLookupProperty(key));
+                if (direction === 'desc') {
+                    order.setAttribute('descending', 'true');
+                }
+
+                // after the columns, where Advanced Find puts it
+                const lastAttribute = [...entity.children].filter(child => child.tagName === 'attribute' || child.tagName === 'all-attributes').pop();
+                entity.insertBefore(order, lastAttribute ? lastAttribute.nextSibling : entity.firstChild);
+            });
+        } else {
+            const parameters = readQueryParameters(window.location.search).filter(([k]) => k !== '$orderby' && k !== '$skiptoken');
+            parameters.push(['$orderby', `${key} ${direction}`]);
+            href = buildQueryUrl(resourcePath, parameters) + window.location.hash;
+        }
+
+        if (!href) {
+            return label;
+        }
 
         return el('a', {
             className: 'sortHeader',
-            href: buildQueryUrl(resourcePath, parameters) + window.location.hash,
+            href,
             title: `Sort by ${label}, ${direction === 'asc' ? 'ascending' : 'descending'}`
         }, label, isCurrent ? (currentSort.direction === 'asc' ? ' ↑' : ' ↓') : '');
+    }
+
+    // The next page of a FetchXML query: the next page number, with the paging cookie of this page.
+    // The cookie is url encoded twice, see the documentation on paging FetchXML with the Web API.
+    function createFetchNextPageLink(pagingCookie) {
+        let cookie = null;
+
+        try {
+            const encoded = typeof pagingCookie === 'string' ? parseXml(pagingCookie).documentElement.getAttribute('pagingcookie') : null;
+            cookie = encoded ? decodeURIComponent(decodeURIComponent(encoded)) : null;
+        } catch {
+            cookie = null; // the next page without a cookie is slower, but the same rows
+        }
+
+        const href = changePageFetch(fetch => {
+            fetch.setAttribute('page', String((parseInt(fetch.getAttribute('page'), 10) || 1) + 1));
+
+            if (cookie) {
+                fetch.setAttribute('paging-cookie', cookie);
+            } else {
+                fetch.removeAttribute('paging-cookie');
+            }
+        });
+
+        return href ? el('a', { href, title: 'Open the next page of rows' }, 'next page') : null;
     }
 
     // a lookup shows the name of the row it points to, and copies its id
@@ -4654,8 +5268,7 @@
         }
 
         const keys = collectTableColumns(records, primaryIdAttribute, primaryNameAttribute);
-        const [sortKey, sortDirection] = (readQueryParameters(window.location.search).find(([key]) => key === '$orderby')?.[1] ?? '').split(',')[0].trim().split(/\s+/);
-        const currentSort = sortKey ? { column: sortKey, direction: sortDirection?.toLowerCase() === 'desc' ? 'desc' : 'asc' } : null;
+        const currentSort = readPageSort(new Set(keys));
 
         const cells = records.map(record => keys.map(key => createTableCell(record, key)));
 
@@ -5604,10 +6217,32 @@
             .panel .findSection textarea.findText {
                 display: block;
                 width: 100%;
-                min-height: 8lh;
+                min-height: 24lh;
                 margin-top: 6px;
                 padding: 6px;
-                white-space: pre-wrap;
+                font-size: 12px !important;
+                white-space: pre;
+                tab-size: 2;
+            }
+
+            /* the columns of a related table which are kept as they are, e.g. from a view */
+            .findKeptLine {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) 56px;
+                gap: 4px;
+                align-items: center;
+                min-height: 24px;
+                padding-left: 7px;
+            }
+
+            .findKeptText {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .findKeptLine:hover > .findRemove, .findKeptLine:focus-within > .findRemove {
+                visibility: visible;
             }
 
             .findSortLine {
@@ -5642,8 +6277,10 @@
                 padding: 8px 10px;
                 font-size: 12px;
                 line-height: 1.5;
+                max-height: 50vh;
+                overflow: auto;
                 white-space: pre-wrap;
-                word-break: break-all;
+                overflow-wrap: anywhere;
                 background: white;
                 border: 1px solid #c8c8c8;
             }
