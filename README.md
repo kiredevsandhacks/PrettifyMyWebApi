@@ -15,6 +15,8 @@ Create new rows by using the 'new row' button.
 
 Browse related rows by using the 'relationships' button. When viewing related rows, use the 'disassociate' button to disassociate the row from the parent/related row. 
 
+Find rows with the 'find' button on a row or a list of rows. Build a filter from columns, groups of which all, any or none must match, conditions on the row a lookup points to, and conditions on related rows (any, all or none of them match). Compare a column with another column of the same row, and use the Dataverse query functions such as 'in the last x days' and 'equals current user'. Choose the columns, the sort and the number of rows, then run the query: the rows are shown as a table below find. The query is the url, so you can bookmark it, share it or copy its $filter for List rows in Power Automate.
+
 Quickly copy the contents of a column to your clipboard by hovering and clicking text contents.
 
 You can prettify single rows, but also the results of your OData and FetchXml queries.

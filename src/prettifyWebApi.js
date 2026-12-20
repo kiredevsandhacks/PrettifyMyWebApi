@@ -1,5 +1,6 @@
 (async function () {
-    if (!['#p', '#pf', '#pr'].includes(window.location.hash)) {
+    // #p: prettify, #pf: a flow from Power Automate, #pr: related rows, #pq: rows with find open
+    if (!['#p', '#pf', '#pr', '#pq'].includes(window.location.hash)) {
         return;
     }
 
@@ -101,6 +102,13 @@
         copyBusy: false,
         foundNavigationProperties: [],
         mainView: null,
+        find: null, // the query find edits, see createFind
+        findSlot: null, // where find is rendered, above the rows
+        findRequest: null,
+        findProblems: null,
+        updatePageActions: null, // sets the actions in the header, which change when find opens or closes
+        lastCollection: null, // the rows of the page, to show them in another layout
+        lastCollectionPluralName: null,
     };
 
     const memoizedCalls = {};
@@ -1081,6 +1089,16 @@
         const header = createHeader();
         const canCreateOrBrowse = !isPreview && relationship == null && logicalName && !isCreateMode;
 
+        // find edits the query of a plain list of rows, e.g. accounts?$filter=..., also when the query failed
+        const isPlainCollection = /^[A-Za-z0-9_]+$/.test(resourcePath);
+        const canFind = canCreateOrBrowse && isPlainCollection && (isMultiple || json.error != null);
+        const isTable = isMultiple && !isPreview && getCollectionLayout() === 'table';
+
+        if (isMultiple && !isPreview) {
+            state.lastCollection = json;
+            state.lastCollectionPluralName = initialPluralName;
+        }
+
         let rows;
         let rowActions = []; // the actions on the main row, its first line
         let singleRecordId = null;
@@ -1093,7 +1111,7 @@
             const title = relationship != null ? 'related ' + pluralName : pluralName;
             setTitle(title);
             header.readContext.append(title, ' ', createMuted(describeRowCount(json)));
-            rows = await renderCollectionRows(json, recordOptions);
+            rows = isTable ? null : await renderCollectionRows(json, recordOptions);
         } else {
             setTitle(logicalName);
             singleRecordId = json[entity.primaryIdAttribute];
@@ -1135,11 +1153,17 @@
             }
         }
 
+        state.findSlot = canFind ? el('div', { className: 'findSlot' }) : null;
+
+        // as a table, the rows are shown without the braces of the response
+        const body = isTable
+            ? renderCollectionTable(json, recordOptions, true)
+            : ['{', createBlock([createActionRow(rowActions, 'readOnly'), ...rows]), '}'];
+
         const panel = el('pre', { className: isPreview ? 'pfwa-root' : 'pfwa-root mainPanel panel' },
             header.element,
-            '{',
-            createBlock([createActionRow(rowActions, 'readOnly'), ...rows]),
-            '}');
+            state.findSlot,
+            body);
 
         container.replaceChildren(panel);
 
@@ -1161,16 +1185,35 @@
             newRowLink.title = 'Create a new row in this table';
         }
 
-        setActions(header.readActions, [
-            isMultiple && typeof json[nextLinkKey] === 'string' ? createNextPageLink(json[nextLinkKey]) : null,
-            newRowLink,
-            isCreateMode ? null : el('a', { href: window.location.href.split('#')[0], title: 'Show the response of the Web Api as is' }, 'raw json'),
-        ]);
+        // a row opens find on its table, a list of rows opens find on its query
+        let findLink = null;
+        if (canFind) {
+            findLink = actionLink('find', () => openFind(initialPluralName, logicalName));
+            findLink.title = 'Filter, sort and choose the columns of these rows';
+        } else if (canCreateOrBrowse && !isMultiple && singleRecordId != null && !isSingleColumnValueOnly) {
+            findLink = el('a', { href: `${apiUrl}${initialPluralName}?$top=50${findHash}`, title: `Find rows of ${logicalName}` }, 'find');
+        }
+
+        const rawJsonLink = isCreateMode ? null : el('a', { href: window.location.href.split('#')[0], title: 'Show the response of the Web Api as is' }, 'raw json');
+        const nextPageLink = isMultiple && typeof json[nextLinkKey] === 'string' ? createNextPageLink(json[nextLinkKey]) : null;
+        const layoutLink = isMultiple ? createLayoutLink() : null;
+
+        state.updatePageActions = () => setActions(header.readActions, state.find?.open && canFind
+            ? [...createFindActions(), nextPageLink, layoutLink, rawJsonLink]
+            : [nextPageLink, findLink, layoutLink, newRowLink, rawJsonLink]);
+        state.updatePageActions();
 
         const clientdata = state.originalRecord?.clientdata;
         // not for a new row, where originalRecord is still the flow which was open
         if (!isMultiple && !isCreateMode && pluralName === 'workflows' && typeof clientdata === 'string' && clientdata.startsWith('{"')) {
             createMonacoEditorControls(panel, header, singleRecordId, clientdata);
+        }
+
+        // find stays open when the rows are shown in another layout, and opens with the page on #pq
+        if (canFind && (state.find?.open || window.location.hash === findHash)) {
+            await openFind(initialPluralName, logicalName);
+        } else if (!canFind && window.location.hash === findHash) {
+            history.replaceState(null, '', window.location.pathname + window.location.search + '#p');
         }
 
         return { panel, header };
@@ -2668,6 +2711,1988 @@
     }
 
     // ---------------------------------------------------------------------
+    // Find
+    // ---------------------------------------------------------------------
+
+    /*
+     * Find builds a query on the table of the page: a filter, the columns, the sort and the number of rows.
+     * The query lives in the url: 'run' opens the url of the query with #pq, which shows the rows with find open above them.
+     * So back, bookmarks and shared links work, and find keeps nothing of its own between pages.
+     *
+     * The filter is a tree of nodes:
+     *   group:     { kind: 'group', match, children }               match: 'all', 'any' or 'none' of the children match
+     *   condition: { kind: 'condition', column, operator, value, values, valueColumn }
+     *   lookup:    { kind: 'lookup', navigation, match, children }   conditions on the row a lookup column points to
+     *   related:   { kind: 'related', navigation, quantifier, match, children }
+     *              conditions on the rows which point to this row, quantifier: 'any', 'all' or 'none' of them match
+     * writeFilter writes it as $filter, readFilter reads it back.
+     */
+
+    const findHash = '#pq';
+    const findCachePrefix = 'pfwaFind:';
+    const layoutStorageKey = 'pfwaCollectionLayout';
+
+    // the operators which compare a column with a value, or with another column of the same row
+    const comparisonOperators = ['eq', 'ne', 'gt', 'ge', 'lt', 'le'];
+    const textFunctions = ['contains', 'startswith', 'endswith'];
+
+    // the Dataverse query functions on dates: without a value, and with a number of units ('in the last x days')
+    const dateFunctions = ['Today', 'Yesterday', 'Tomorrow', 'ThisWeek', 'ThisMonth', 'ThisYear', 'LastWeek', 'LastMonth', 'LastYear', 'NextWeek', 'NextMonth', 'NextYear'];
+    const dateXFunctions = ['LastXHours', 'LastXDays', 'LastXWeeks', 'LastXMonths', 'LastXYears', 'NextXHours', 'NextXDays', 'NextXWeeks', 'NextXMonths', 'NextXYears', 'OlderThanXDays', 'OlderThanXWeeks', 'OlderThanXMonths', 'OlderThanXYears'];
+    const userFunctions = ['EqualUserId', 'NotEqualUserId', 'EqualUserTeams', 'EqualUserOrUserTeams'];
+    const listFunctions = ['In', 'NotIn', 'ContainValues', 'DoesNotContainValues'];
+    const pairFunctions = ['Between', 'NotBetween'];
+    const valueFunctions = ['On', 'OnOrAfter', 'OnOrBefore'];
+    const findFunctions = [...dateFunctions, ...dateXFunctions, ...userFunctions, ...listFunctions, ...pairFunctions, ...valueFunctions];
+
+    const findOperatorLabels = {
+        eq: 'equals', ne: 'does not equal', gt: 'is greater than', ge: 'is greater than or equal to', lt: 'is less than', le: 'is less than or equal to',
+        contains: 'contains', notcontains: 'does not contain', startswith: 'begins with', notstartswith: 'does not begin with', endswith: 'ends with', notendswith: 'does not end with',
+        null: 'does not contain data', notnull: 'contains data',
+        In: 'is one of', NotIn: 'is not one of', Between: 'is between', NotBetween: 'is not between',
+        ContainValues: 'contains', DoesNotContainValues: 'does not contain',
+        On: 'on', OnOrAfter: 'on or after', OnOrBefore: 'on or before',
+        EqualUserId: 'equals current user', NotEqualUserId: 'does not equal current user', EqualUserTeams: `equals current user's teams`, EqualUserOrUserTeams: 'equals current user or their teams',
+    };
+
+    // for dates, greater and less than read as after and before
+    const dateOperatorLabels = { gt: 'after', ge: 'at or after', lt: 'before', le: 'at or before' };
+
+    const isFunctionOperator = operator => /^[A-Z]/.test(operator);
+
+    // e.g. LastXDays => 'in the last x days', ThisWeek => 'this week'
+    function operatorLabel(operator, type) {
+        if (type === 'date' && dateOperatorLabels[operator]) {
+            return dateOperatorLabels[operator];
+        }
+
+        return findOperatorLabels[operator] ?? operator
+            .replace(/^LastX/, 'in the last x ')
+            .replace(/^NextX/, 'in the next x ')
+            .replace(/^OlderThanX/, 'older than x ')
+            .replace(/([a-z])([A-Z])/g, '$1 $2')
+            .toLowerCase();
+    }
+
+    // what an operator compares with: nothing, one value, a number of units, two values or a list of values
+    function findValueKind(operator) {
+        if (operator === 'null' || operator === 'notnull' || dateFunctions.includes(operator) || userFunctions.includes(operator)) {
+            return 'none';
+        } else if (dateXFunctions.includes(operator)) {
+            return 'x';
+        } else if (pairFunctions.includes(operator)) {
+            return 'two';
+        } else if (listFunctions.includes(operator)) {
+            return 'list';
+        }
+        return 'one';
+    }
+
+    // The operators which can be used on a column. The query functions only on the columns of the table itself:
+    // their PropertyName is a column of the table, not a path through a lookup or a related row.
+    function findOperatorsFor(type, column, scope) {
+        const empty = ['notnull', 'null'];
+        const targets = column?.targets ?? [];
+        let operators;
+
+        switch (type) {
+            case 'text': operators = ['eq', 'ne', 'contains', 'notcontains', 'startswith', 'notstartswith', 'endswith', 'notendswith', 'In', 'NotIn', ...empty]; break;
+            case 'number': operators = ['eq', 'ne', 'gt', 'ge', 'lt', 'le', 'Between', 'NotBetween', 'In', 'NotIn', ...empty]; break;
+            case 'date': operators = ['On', 'OnOrAfter', 'OnOrBefore', 'gt', 'lt', ...dateFunctions, ...dateXFunctions, ...empty]; break;
+            case 'choice': operators = ['eq', 'ne', 'In', 'NotIn', ...empty]; break;
+            case 'choices': operators = ['ContainValues', 'DoesNotContainValues', ...empty]; break;
+            case 'id': operators = ['eq', 'ne', 'In', 'NotIn', ...empty]; break;
+            case 'lookup': operators = [
+                'eq', 'ne',
+                ...(targets.includes('systemuser') ? ['EqualUserId', 'NotEqualUserId'] : []),
+                ...(targets.includes('team') ? ['EqualUserTeams', 'EqualUserOrUserTeams'] : []),
+                ...empty]; break;
+            default: operators = ['eq', 'ne', ...empty];
+        }
+
+        return scope.allowFunctions ? operators : operators.filter(operator => !isFunctionOperator(operator));
+    }
+
+    // ---------------------------------------------------------------------
+    // Find: metadata
+    // ---------------------------------------------------------------------
+
+    // the types of columns find knows how to filter on, from the AttributeType of a column
+    function findColumnType(attribute) {
+        switch (attribute.AttributeType) {
+            case 'String': case 'Memo': case 'EntityName': return 'text';
+            case 'Integer': case 'BigInt': case 'Decimal': case 'Double': case 'Money': return 'number';
+            case 'DateTime': return 'date';
+            case 'Boolean': return 'boolean';
+            case 'Picklist': case 'State': case 'Status': return 'choice';
+            case 'Lookup': case 'Customer': case 'Owner': return 'lookup';
+            case 'Uniqueidentifier': return 'id';
+            case 'Virtual': return attribute.AttributeTypeName?.Value === 'MultiSelectPicklistType' ? 'choices' : null;
+            default: return null; // e.g. files, images and party lists
+        }
+    }
+
+    const findTypeLabels = { text: 'text', number: 'number', date: 'date and time', boolean: 'yes or no', choice: 'choice', choices: 'choices', lookup: 'lookup', id: 'unique identifier' };
+
+    const findTables = new Map(); // logical name => promise of the table, a failed load is retried the next time
+
+    function retrieveFindTable(logicalName) {
+        if (!findTables.has(logicalName)) {
+            const promise = loadFindTable(logicalName);
+            promise.catch(() => findTables.delete(logicalName));
+            findTables.set(logicalName, promise);
+        }
+
+        return findTables.get(logicalName);
+    }
+
+    // a table as find needs it: its columns with their types, the targets of its lookups and the options of its choices,
+    // the lookups to filter through and the related rows to filter on
+    async function loadFindTable(logicalName) {
+        if (!/^[a-z0-9_]+$/i.test(logicalName)) {
+            throw new Error('unknown table: ' + logicalName);
+        }
+
+        const definition = `${apiUrl}EntityDefinitions(LogicalName='${logicalName}')`;
+        const relationshipsQuery = '?$select=LogicalName&$expand='
+            + 'ManyToOneRelationships($select=ReferencingAttribute,ReferencingEntityNavigationPropertyName,ReferencedEntity),'
+            + 'OneToManyRelationships($select=ReferencedEntityNavigationPropertyName,ReferencingEntity,ReferencingAttribute),'
+            + 'ManyToManyRelationships($select=Entity1LogicalName,Entity2LogicalName,Entity1NavigationPropertyName,Entity2NavigationPropertyName)';
+
+        const [entity, attributesJson, lookupsJson, relationshipsJson, ...optionSetAttributes] = await Promise.all([
+            findEntityByLogicalName(logicalName),
+            odataFetch(`${definition}/Attributes?$select=LogicalName,AttributeType,AttributeTypeName,AttributeOf,DisplayName,IsValidForAdvancedFind&$filter=IsValidForRead eq true`, true),
+            odataFetch(`${definition}/Attributes/Microsoft.Dynamics.CRM.LookupAttributeMetadata?$select=LogicalName,Targets`, true),
+            odataFetch(definition + relationshipsQuery, true),
+            ...['PicklistAttributeMetadata', 'MultiSelectPicklistAttributeMetadata', 'StateAttributeMetadata', 'StatusAttributeMetadata', 'BooleanAttributeMetadata']
+                .map(metadataType => retrieveOptionSetAttributes(logicalName, metadataType)),
+        ]);
+
+        if (relationshipsJson.error) {
+            throw new Error(relationshipsJson.error.message);
+        }
+
+        const targets = new Map(readMetadataRows(lookupsJson).map(a => [a.LogicalName, a.Targets ?? []]));
+        const optionSets = new Map(optionSetAttributes.flat().map(a => [a.LogicalName, a.GlobalOptionSet ?? a.OptionSet]));
+        const columns = new Map();
+
+        // AttributeOf is set for helper columns like 'owneridname', those cannot be filtered on
+        for (const attribute of readMetadataRows(attributesJson)) {
+            const type = findColumnType(attribute);
+
+            if (type == null || attribute.AttributeOf != null) {
+                continue;
+            }
+
+            columns.set(attribute.LogicalName, {
+                name: attribute.LogicalName,
+                type,
+                label: attribute.DisplayName?.UserLocalizedLabel?.Label ?? null,
+                hiddenInAdvancedFind: attribute.IsValidForAdvancedFind?.Value === false,
+                targets: targets.get(attribute.LogicalName) ?? [],
+                optionSet: optionSets.get(attribute.LogicalName) ?? null,
+            });
+        }
+
+        const lookups = (relationshipsJson.ManyToOneRelationships ?? [])
+            .filter(r => r.ReferencingEntityNavigationPropertyName)
+            .map(r => ({ navigation: r.ReferencingEntityNavigationPropertyName, table: r.ReferencedEntity, column: r.ReferencingAttribute }));
+
+        const collections = (relationshipsJson.OneToManyRelationships ?? [])
+            .filter(r => r.ReferencedEntityNavigationPropertyName)
+            .map(r => ({ navigation: r.ReferencedEntityNavigationPropertyName, table: r.ReferencingEntity, column: r.ReferencingAttribute }));
+
+        // a many to many relationship of a table with itself has a navigation property on both sides
+        for (const r of relationshipsJson.ManyToManyRelationships ?? []) {
+            if (r.Entity1LogicalName === logicalName && r.Entity1NavigationPropertyName) {
+                collections.push({ navigation: r.Entity1NavigationPropertyName, table: r.Entity2LogicalName, manyToMany: true });
+            }
+            if (r.Entity2LogicalName === logicalName && r.Entity2NavigationPropertyName) {
+                collections.push({ navigation: r.Entity2NavigationPropertyName, table: r.Entity1LogicalName, manyToMany: true });
+            }
+        }
+
+        const byNavigation = (a, b) => a.navigation.localeCompare(b.navigation);
+
+        return {
+            logicalName,
+            entitySetName: entity?.EntitySetName,
+            columns: new Map([...columns].sort(([a], [b]) => a.localeCompare(b))),
+            lookups: lookups.sort(byNavigation),
+            collections: collections.sort(byNavigation),
+            lookupByNavigation: new Map(lookups.map(l => [l.navigation, l])),
+            collectionByNavigation: new Map(collections.map(c => [c.navigation, c])),
+        };
+    }
+
+    // the table of every node with children: the root and groups are on the table of their parent,
+    // a lookup on the table it points to, related rows on their own table. Null when it is not known.
+    const findNodeTables = new WeakMap();
+
+    async function resolveFindTables(node, table) {
+        findNodeTables.set(node, table);
+
+        await Promise.all((node.children ?? []).filter(child => child.children).map(async child => {
+            let childTable = table;
+
+            if (child.kind === 'lookup' || child.kind === 'related') {
+                const relationship = child.kind === 'lookup'
+                    ? table?.lookupByNavigation.get(child.navigation)
+                    : table?.collectionByNavigation.get(child.navigation);
+
+                childTable = relationship ? await retrieveFindTable(relationship.table).catch(() => null) : null;
+            }
+
+            await resolveFindTables(child, childTable);
+        }));
+    }
+
+    // ---------------------------------------------------------------------
+    // Find: writing the filter
+    // ---------------------------------------------------------------------
+
+    const datePattern = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+    const numberPattern = /^-?\d+(\.\d+)?$/;
+
+    function joinWord(match) {
+        return match === 'all' ? 'and' : 'or';
+    }
+
+    // Writes the filter as $filter. Returns the text and the problems which keep it from running, e.g. a missing value.
+    function writeFilter(filter) {
+        const problems = [];
+        const scope = { table: findNodeTables.get(filter) ?? null, prefix: '', variables: [] };
+        const text = writeGroup(filter, scope, null, problems) ?? '';
+
+        return { text, problems };
+    }
+
+    // 'all' joins the children with and, 'any' with or, 'none' negates them joined with or.
+    // A group inside another group is put between parentheses, so it is read back as a group.
+    function writeGroup(group, scope, parentMatch, problems) {
+        // a lookup which is written as part of the group gives a part per condition
+        const parts = group.children.flatMap(child => writeNode(child, scope, group.match, problems) ?? []).filter(Boolean);
+
+        if (parts.length === 0) {
+            return null;
+        }
+
+        const text = parts.join(` ${joinWord(group.match)} `);
+
+        if (group.match === 'none') {
+            // a group is already between parentheses
+            const isWrapped = parts.length === 1 && group.children.filter(child => child.kind === 'group').length === 1 && text.startsWith('(');
+            return isWrapped ? `not ${text}` : `not (${text})`;
+        }
+
+        return parts.length > 1 && parentMatch != null ? `(${text})` : text;
+    }
+
+    function writeNode(node, scope, parentMatch, problems) {
+        switch (node.kind) {
+            case 'group':
+                return writeGroup(node, { ...scope, table: findNodeTables.get(node) ?? scope.table }, parentMatch, problems);
+            case 'condition':
+                return writeCondition(node, scope, problems);
+            case 'lookup':
+                return writeLookup(node, scope, parentMatch, problems);
+            case 'related':
+                return writeRelated(node, scope, problems);
+        }
+        return null;
+    }
+
+    // The conditions on a lookup become paths, e.g. primarycontactid/fullname eq 'x'. When they are joined the same
+    // way as the group they are in, they are written as part of it, so reading the filter back gives the same lookup.
+    function writeLookup(node, scope, parentMatch, problems) {
+        const innerScope = { table: findNodeTables.get(node) ?? null, prefix: scope.prefix + node.navigation + '/', variables: scope.variables, inLookup: true };
+
+        if (node.match !== 'none' && parentMatch != null && joinWord(node.match) === joinWord(parentMatch)) {
+            return node.children.flatMap(child => writeNode(child, innerScope, node.match, problems) ?? []).filter(Boolean);
+        }
+
+        return writeGroup(node, innerScope, parentMatch, problems);
+    }
+
+    // e.g. contact_customer_accounts/any(c:c/jobtitle eq 'x'), with a variable which is not used by a lambda around it
+    function writeRelated(node, scope, problems) {
+        const table = findNodeTables.get(node) ?? null;
+        const base = (table?.logicalName ?? node.navigation).charAt(0).toLowerCase();
+        let variable = /^[a-z]$/.test(base) ? base : 'r';
+
+        for (let i = 2; scope.variables.includes(variable); i++) {
+            variable = base + i;
+        }
+
+        const innerScope = { table, prefix: variable + '/', variables: [...scope.variables, variable] };
+        const body = writeGroup({ ...node, kind: 'group' }, innerScope, null, problems);
+        const path = scope.prefix + node.navigation;
+
+        if (node.quantifier === 'all') {
+            if (!body) {
+                problems.push(`${node.navigation}: add a condition which all related rows match`);
+                return null;
+            }
+            return `${path}/all(${variable}:${body})`;
+        }
+
+        const any = body ? `${path}/any(${variable}:${body})` : `${path}/any()`;
+
+        return node.quantifier === 'none' ? `not ${any}` : any;
+    }
+
+    // the property of a column in a filter, select or sort: lookups are filtered on as _name_value.
+    // Without the metadata of the table, isLookup says what the column was read as.
+    function columnProperty(name, column, isLookup = false) {
+        return column?.type === 'lookup' || (column == null && isLookup) ? `_${name}_value` : name;
+    }
+
+    function writeCondition(node, scope, problems) {
+        const column = scope.table?.columns.get(node.column);
+        const type = column?.type ?? node.literalType ?? 'text';
+        const { operator } = node;
+        const property = scope.prefix + columnProperty(node.column, column, node.lookupProperty);
+        const label = `${node.column} ${operatorLabel(operator, type)}`;
+        const problem = message => problems.push(`${label}: ${message}`);
+        const kind = findValueKind(operator);
+
+        if (operator === 'null' || operator === 'notnull') {
+            return `${property} ${operator === 'null' ? 'eq' : 'ne'} null`;
+        }
+
+        if (isFunctionOperator(operator)) {
+            const parameters = [`PropertyName='${node.column}'`];
+
+            if (kind === 'one') {
+                parameters.push(`PropertyValue=${quote(checkValue(type, node.value, problem))}`);
+            } else if (kind === 'x') {
+                if (!/^\d+$/.test((node.value ?? '').trim())) {
+                    problem('needs a whole number');
+                }
+                parameters.push(`PropertyValue=${(node.value ?? '').trim()}`);
+            } else if (kind === 'two' || kind === 'list') {
+                const values = (node.values ?? []).map(v => checkValue(type === 'choices' ? 'choice' : type, v, problem));
+
+                if (kind === 'two' && values.length !== 2) {
+                    problem('needs two values');
+                } else if (values.length === 0) {
+                    problem('needs at least one value');
+                }
+                parameters.push(`PropertyValues=[${values.map(quote).join(',')}]`);
+            }
+
+            return `Microsoft.Dynamics.CRM.${operator}(${parameters.join(',')})`;
+        }
+
+        const textFunction = operator.replace(/^not/, '');
+        if (textFunctions.includes(textFunction)) {
+            if (!node.value) {
+                problem('needs a value');
+            }
+            const text = `${textFunction}(${property},${quote(node.value ?? '')})`;
+            return operator.startsWith('not') ? `not ${text}` : text;
+        }
+
+        // a column of the same row, e.g. modifiedon gt createdon
+        if (node.valueColumn != null) {
+            if (!node.valueColumn) {
+                problem('needs a column to compare with');
+            }
+            return `${property} ${operator} ${scope.prefix}${columnProperty(node.valueColumn, scope.table?.columns.get(node.valueColumn), node.valueLookupProperty)}`;
+        }
+
+        return `${property} ${operator} ${writeLiteral(type, node.value, problem)}`;
+    }
+
+    function quote(text) {
+        return `'${String(text).replaceAll(`'`, `''`)}'`;
+    }
+
+    // checks a value for the type of its column, returns it trimmed (text as is)
+    function checkValue(type, value, problem) {
+        const raw = value == null ? '' : String(value);
+        const text = type === 'text' ? raw : raw.trim();
+
+        if (text === '') {
+            problem('needs a value');
+        } else if (type === 'number' && !numberPattern.test(text)) {
+            problem('needs a number');
+        } else if (type === 'date' && !datePattern.test(text)) {
+            problem('needs a date, e.g. 2026-01-31');
+        } else if (type === 'choice' && !/^-?\d+$/.test(text)) {
+            problem('needs the number of a choice');
+        } else if ((type === 'lookup' || type === 'id') && !guidPattern.test(stripBraces(text))) {
+            problem('needs an id');
+        } else if (type === 'boolean' && text !== 'true' && text !== 'false') {
+            problem('needs true or false');
+        }
+
+        return type === 'lookup' || type === 'id' ? stripBraces(text) : text;
+    }
+
+    function writeLiteral(type, value, problem) {
+        const text = checkValue(type, value, problem);
+        return type === 'text' ? quote(text) : text;
+    }
+
+    // ---------------------------------------------------------------------
+    // Find: reading the filter
+    // ---------------------------------------------------------------------
+
+    // literals: strings, guids, dates and numbers. Identifiers include the namespace of the query functions
+    const filterTokenPattern = /\s+|([(),\/:\[\]=])|('(?:[^']|'')*')|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![\w-])|(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?)(?![\w-])|(-?\d+(?:\.\d+)?)(?![\w-])|([a-z_][\w.]*)/iy;
+
+    function tokenizeFilter(text) {
+        const tokens = [];
+        filterTokenPattern.lastIndex = 0;
+
+        while (filterTokenPattern.lastIndex < text.length) {
+            const start = filterTokenPattern.lastIndex;
+            const match = filterTokenPattern.exec(text);
+
+            if (match == null) {
+                throw new Error(`find does not understand '${text.slice(start, start + 20)}'`);
+            }
+
+            const [, punctuation, string, guid, date, number, identifier] = match;
+
+            if (punctuation) {
+                tokens.push({ type: 'punctuation', value: punctuation });
+            } else if (string) {
+                tokens.push({ type: 'literal', literalType: 'text', value: string.slice(1, -1).replaceAll(`''`, `'`) });
+            } else if (guid) {
+                tokens.push({ type: 'literal', literalType: 'id', value: guid });
+            } else if (date) {
+                tokens.push({ type: 'literal', literalType: 'date', value: date });
+            } else if (number) {
+                tokens.push({ type: 'literal', literalType: 'number', value: number });
+            } else if (identifier) {
+                const lower = identifier.toLowerCase();
+
+                if (lower === 'true' || lower === 'false') {
+                    tokens.push({ type: 'literal', literalType: 'boolean', value: lower });
+                } else if (lower === 'null') {
+                    tokens.push({ type: 'literal', literalType: 'null', value: null });
+                } else {
+                    tokens.push({ type: 'identifier', value: identifier });
+                }
+            }
+        }
+
+        return tokens;
+    }
+
+    // Parses the part of the OData $filter syntax that find can show: and, or, not, parentheses, comparisons, contains,
+    // startswith, endswith, the Dataverse query functions and any or all on related rows. Throws on anything else.
+    function parseFilterText(text) {
+        const tokens = tokenizeFilter(text);
+        let position = 0;
+
+        const peek = (offset = 0) => tokens[position + offset];
+        const isWord = (token, word) => token?.type === 'identifier' && token.value.toLowerCase() === word;
+        const isPunctuation = (token, value) => token?.type === 'punctuation' && token.value === value;
+
+        function fail(message) {
+            throw new Error(message ?? `find does not understand the $filter near '${tokens.slice(position, position + 4).map(t => t.value).join(' ')}'`);
+        }
+
+        function expect(value) {
+            if (!isPunctuation(peek(), value)) {
+                fail();
+            }
+            position++;
+        }
+
+        function identifier() {
+            const token = tokens[position++];
+            if (token?.type !== 'identifier') {
+                position--;
+                fail();
+            }
+            return token.value;
+        }
+
+        function parseOr() {
+            const items = [parseAnd()];
+            while (isWord(peek(), 'or')) {
+                position++;
+                items.push(parseAnd());
+            }
+            return items.length === 1 ? items[0] : { kind: 'or', items };
+        }
+
+        function parseAnd() {
+            const items = [parseUnary()];
+            while (isWord(peek(), 'and')) {
+                position++;
+                items.push(parseUnary());
+            }
+            return items.length === 1 ? items[0] : { kind: 'and', items };
+        }
+
+        function parseUnary() {
+            if (isWord(peek(), 'not')) {
+                position++;
+                return { kind: 'not', item: parseUnary() };
+            }
+            return parsePrimary();
+        }
+
+        function parsePrimary() {
+            if (isPunctuation(peek(), '(')) {
+                position++;
+                const item = parseOr();
+                expect(')');
+                return { kind: 'paren', item };
+            }
+
+            if (peek()?.type === 'identifier' && isPunctuation(peek(1), '(')) {
+                return parseFunction();
+            }
+
+            const path = parsePath();
+
+            if (path.kind === 'lambda') {
+                return path;
+            }
+
+            const operator = peek()?.type === 'identifier' ? peek().value.toLowerCase() : null;
+
+            if (!comparisonOperators.includes(operator)) {
+                fail();
+            }
+            position++;
+
+            return { kind: 'compare', path: path.parts, operator, value: parseValue() };
+        }
+
+        // e.g. primarycontactid/fullname, or a lambda: contact_customer_accounts/any(c:c/jobtitle eq 'x')
+        function parsePath() {
+            const parts = [identifier()];
+
+            while (isPunctuation(peek(), '/')) {
+                position++;
+                const part = identifier();
+                const quantifier = part.toLowerCase();
+
+                if ((quantifier === 'any' || quantifier === 'all') && isPunctuation(peek(), '(')) {
+                    position++;
+
+                    if (isPunctuation(peek(), ')')) {
+                        position++;
+                        return { kind: 'lambda', path: parts, quantifier, variable: null, body: null };
+                    }
+
+                    const variable = identifier();
+                    expect(':');
+                    const body = parseOr();
+                    expect(')');
+
+                    return { kind: 'lambda', path: parts, quantifier, variable, body };
+                }
+
+                parts.push(part);
+            }
+
+            return { kind: 'path', parts };
+        }
+
+        function parseValue() {
+            const token = peek();
+
+            if (token?.type === 'literal') {
+                position++;
+                return { kind: 'literal', literalType: token.literalType, value: token.value };
+            }
+
+            const path = parsePath();
+            if (path.kind !== 'path') {
+                fail();
+            }
+            return { kind: 'column', path: path.parts };
+        }
+
+        // contains(name,'x'), or a query function with named parameters, e.g. Microsoft.Dynamics.CRM.In(PropertyName='x',PropertyValues=['a'])
+        function parseFunction() {
+            const name = identifier();
+            const lower = name.toLowerCase();
+            expect('(');
+
+            if (textFunctions.includes(lower)) {
+                const path = parsePath();
+                expect(',');
+                const value = parseValue();
+                expect(')');
+
+                if (path.kind !== 'path' || value.kind !== 'literal' || value.literalType !== 'text') {
+                    fail();
+                }
+
+                return { kind: 'textFunction', name: lower, path: path.parts, value: value.value };
+            }
+
+            const prefix = 'microsoft.dynamics.crm.';
+            if (!lower.startsWith(prefix)) {
+                fail(`find does not know the function ${name}`);
+            }
+
+            const parameters = {};
+
+            while (!isPunctuation(peek(), ')')) {
+                const parameter = identifier();
+                expect('=');
+                parameters[parameter] = parseParameterValue();
+
+                if (isPunctuation(peek(), ',')) {
+                    position++;
+                }
+            }
+            expect(')');
+
+            return { kind: 'queryFunction', name: name.slice(prefix.length), parameters };
+        }
+
+        function parseParameterValue() {
+            if (isPunctuation(peek(), '[')) {
+                position++;
+                const values = [];
+
+                while (!isPunctuation(peek(), ']')) {
+                    const token = tokens[position++];
+                    if (token?.type !== 'literal') {
+                        position--;
+                        fail();
+                    }
+                    values.push(String(token.value));
+
+                    if (isPunctuation(peek(), ',')) {
+                        position++;
+                    }
+                }
+                position++;
+
+                return values;
+            }
+
+            const token = tokens[position++];
+            if (token?.type !== 'literal') {
+                position--;
+                fail();
+            }
+            return String(token.value);
+        }
+
+        const expression = parseOr();
+
+        if (position < tokens.length) {
+            fail();
+        }
+
+        return expression;
+    }
+
+    function newGroup(match, children = []) {
+        return { kind: 'group', match, children };
+    }
+
+    function unwrapParentheses(expression) {
+        while (expression.kind === 'paren') {
+            expression = expression.item;
+        }
+        return expression;
+    }
+
+    // Reads a $filter into the tree of find. Throws when it uses something find cannot show, then it is edited as text.
+    function readFilter(text) {
+        if (!text.trim()) {
+            return newGroup('all');
+        }
+
+        const filter = toGroup(parseFilterText(text), []);
+        tidyFilter(filter);
+
+        return filter;
+    }
+
+    // a group from an expression: 'a and b' is all of, 'a or b' is any of, 'not (a or b)' is none of
+    function toGroup(expression, variables) {
+        const inner = unwrapParentheses(expression);
+
+        if (inner.kind === 'and' || inner.kind === 'or') {
+            const match = inner.kind === 'and' ? 'all' : 'any';
+            return newGroup(match, inner.items.map(item => toNode(item, match, variables)));
+        }
+
+        if (inner.kind === 'not' && unwrapParentheses(inner.item).kind === 'or') {
+            return newGroup('none', unwrapParentheses(inner.item).items.map(item => toNode(item, 'none', variables)));
+        }
+
+        return newGroup('all', [toNode(inner, 'all', variables)]);
+    }
+
+    function toNode(expression, parentMatch, variables) {
+        switch (expression.kind) {
+            case 'paren': {
+                const inner = unwrapParentheses(expression);
+                const isGroup = inner.kind === 'and' || inner.kind === 'or' || (inner.kind === 'not' && unwrapParentheses(inner.item).kind === 'or');
+                return isGroup ? toGroup(inner, variables) : toNode(inner, parentMatch, variables);
+            }
+            case 'and':
+            case 'or':
+                return toGroup(expression, variables);
+            case 'not': {
+                const item = unwrapParentheses(expression.item);
+
+                if (item.kind === 'textFunction') {
+                    return toCondition({ ...item, negate: true }, parentMatch, variables);
+                } else if (item.kind === 'lambda' && item.quantifier === 'any') {
+                    return toRelated(item, 'none', parentMatch, variables);
+                } else if (item.kind === 'or') {
+                    return toGroup(expression, variables);
+                }
+                return newGroup('none', [toNode(item, 'none', variables)]);
+            }
+            case 'lambda':
+                return toRelated(expression, expression.quantifier, parentMatch, variables);
+            default:
+                return toCondition(expression, parentMatch, variables);
+        }
+    }
+
+    // inside a lambda, paths start with its variable, e.g. c/jobtitle
+    function stripVariable(path, variables) {
+        if (variables.length === 0) {
+            return path;
+        }
+
+        if (path.length < 2 || path[0] !== variables[variables.length - 1]) {
+            throw new Error(`find does not understand '${path.join('/')}' inside any or all`);
+        }
+
+        return path.slice(1);
+    }
+
+    // _parentcustomerid_value => parentcustomerid
+    function stripLookupProperty(name) {
+        return /^_.+_value$/.test(name) ? lookupFieldName(name) : name;
+    }
+
+    // a path through lookups, e.g. primarycontactid/createdby/fullname, becomes a lookup in a lookup with the condition.
+    // They take the match of the group they are in, so their conditions are joined the same way as before.
+    function wrapInLookups(navigations, node, parentMatch) {
+        const match = parentMatch === 'none' ? 'any' : parentMatch;
+
+        return navigations.reduceRight((child, navigation) => ({ kind: 'lookup', navigation, match, children: [child] }), node);
+    }
+
+    function toCondition(expression, parentMatch, variables) {
+        const node = { kind: 'condition', column: null, operator: null, value: '', values: [], valueColumn: null, literalType: null };
+        let path;
+
+        if (expression.kind === 'compare') {
+            const { value, operator } = expression;
+            path = expression.path;
+
+            if (value.kind === 'literal' && value.literalType === 'null') {
+                if (operator !== 'eq' && operator !== 'ne') {
+                    throw new Error(`find does not understand '${operator} null'`);
+                }
+                node.operator = operator === 'eq' ? 'null' : 'notnull';
+            } else if (value.kind === 'column') {
+                const valuePath = stripVariable(value.path, variables);
+                const columnPath = stripVariable(path, variables);
+                if (valuePath.slice(0, -1).join('/') !== columnPath.slice(0, -1).join('/')) {
+                    throw new Error('find can only compare columns of the same row');
+                }
+                node.operator = operator;
+                node.valueColumn = stripLookupProperty(valuePath[valuePath.length - 1]);
+                node.valueLookupProperty = valuePath[valuePath.length - 1] !== node.valueColumn;
+            } else {
+                node.operator = operator;
+                node.value = value.value;
+                node.literalType = value.literalType;
+            }
+        } else if (expression.kind === 'textFunction') {
+            path = expression.path;
+            node.operator = (expression.negate ? 'not' : '') + expression.name;
+            node.value = expression.value;
+            node.literalType = 'text';
+        } else if (expression.kind === 'queryFunction') {
+            const name = findFunctions.find(f => f.toLowerCase() === expression.name.toLowerCase());
+            const { PropertyName: propertyName, PropertyValue: propertyValue, PropertyValues: propertyValues } = expression.parameters;
+
+            if (!name) {
+                throw new Error(`find does not know the function ${expression.name}`);
+            }
+            if (typeof propertyName !== 'string' || propertyName.includes('/') || variables.length) {
+                throw new Error(`find can only use ${name} on a column of the table itself`);
+            }
+
+            path = [propertyName];
+            node.operator = name;
+
+            const kind = findValueKind(name);
+            if (kind === 'one' || kind === 'x') {
+                node.value = propertyValue ?? '';
+            } else if (kind === 'two' || kind === 'list') {
+                node.values = Array.isArray(propertyValues) ? propertyValues : [];
+            }
+        } else {
+            throw new Error('find does not understand this $filter');
+        }
+
+        path = expression.kind === 'queryFunction' ? path : stripVariable(path, variables);
+        node.column = stripLookupProperty(path[path.length - 1]);
+        node.lookupProperty = node.column !== path[path.length - 1];
+
+        return wrapInLookups(path.slice(0, -1), node, parentMatch);
+    }
+
+    function toRelated(expression, quantifier, parentMatch, variables) {
+        const path = stripVariable(expression.path, variables);
+        const body = expression.body ? toGroup(expression.body, [...variables, expression.variable]) : newGroup('all');
+        const node = { kind: 'related', navigation: path[path.length - 1], quantifier, match: body.match, children: body.children };
+
+        return wrapInLookups(path.slice(0, -1), node, parentMatch);
+    }
+
+    // Conditions on the same lookup are brought together in one lookup, e.g. primarycontactid/firstname and
+    // primarycontactid/lastname. A group which only holds a lookup joined the same way is that lookup.
+    function tidyFilter(node) {
+        if (!node.children) {
+            return;
+        }
+
+        node.children.forEach(tidyFilter);
+
+        const children = [];
+        for (const child of node.children) {
+            const same = child.kind === 'lookup' && children.find(c => c.kind === 'lookup' && c.navigation === child.navigation && c.match === child.match);
+
+            if (same) {
+                same.children.push(...child.children);
+                tidyFilter(same);
+            } else if (child.kind === 'group' && child.match !== 'none' && child.children.length === 1 && child.children[0].kind === 'lookup' && child.children[0].match === child.match) {
+                children.push(child.children[0]);
+            } else {
+                children.push(child);
+            }
+        }
+
+        node.children = children;
+    }
+
+    // ---------------------------------------------------------------------
+    // Find: the query in the url
+    // ---------------------------------------------------------------------
+
+    // the parameters of a query string, decoded. Unlike URLSearchParams, a + stays a +, as OData does not use it for spaces
+    function readQueryParameters(search) {
+        return search.replace(/^\?/, '').split('&').filter(Boolean).map(part => {
+            const index = part.indexOf('=');
+            const [key, value] = index === -1 ? [part, ''] : [part.slice(0, index), part.slice(index + 1)];
+
+            try {
+                return [decodeURIComponent(key), decodeURIComponent(value)];
+            } catch {
+                return [key, value];
+            }
+        });
+    }
+
+    // encoded, but the characters of OData stay readable
+    function encodeQueryValue(value) {
+        return encodeURIComponent(value).replace(/%(2C|2F|3A|40|24|3D|5B|5D|27|28|29)/gi, (match) => decodeURIComponent(match));
+    }
+
+    function buildQueryUrl(pluralName, parameters) {
+        return apiUrl + pluralName + (parameters.length ? '?' + parameters.map(([key, value]) => key + '=' + encodeQueryValue(value)).join('&') : '');
+    }
+
+    // the parameters find edits, the others are sent unchanged, except those of paging and views
+    const findParameters = ['$filter', '$select', '$orderby', '$top', '$count'];
+    const droppedParameters = ['$skiptoken', 'savedQuery', 'userQuery', 'fetchXml'];
+
+    function splitList(text) {
+        return text.split(',').map(part => part.trim()).filter(Boolean);
+    }
+
+    // The filter of the last runs, so a filter is shown the way it was built, e.g. a group of one condition.
+    // A filter which is not remembered, e.g. from a bookmark, is read from the text.
+    function rememberFilter(pluralName, text, filter) {
+        try {
+            sessionStorage.setItem(findCachePrefix + pluralName + ':' + text, JSON.stringify(filter));
+        } catch {
+            // ignore, e.g. a full storage
+        }
+    }
+
+    function recallFilter(pluralName, text) {
+        try {
+            const filter = JSON.parse(sessionStorage.getItem(findCachePrefix + pluralName + ':' + text));
+            return filter?.kind === 'group' && Array.isArray(filter.children) ? filter : null;
+        } catch {
+            return null;
+        }
+    }
+
+    // the query of the page as find edits it
+    async function createFind(pluralName, logicalName) {
+        const parameters = readQueryParameters(window.location.search);
+        const get = key => parameters.find(([k]) => k === key)?.[1];
+        const notes = [];
+
+        let table = null;
+        try {
+            table = await retrieveFindTable(logicalName);
+        } catch (error) {
+            notes.push(`The columns of ${logicalName} could not be loaded: ${error.message ?? error}`);
+        }
+
+        const filterText = get('$filter') ?? '';
+        let filter = recallFilter(pluralName, filterText);
+        let textMode = false;
+
+        if (filter == null) {
+            try {
+                filter = readFilter(filterText);
+            } catch (error) {
+                filter = newGroup('all');
+                textMode = true;
+                notes.push(`${error.message}, so the filter is edited as text.`);
+            }
+        }
+
+        await resolveFindTables(filter, table);
+
+        if (['savedQuery', 'userQuery', 'fetchXml'].some(key => get(key) != null)) {
+            notes.push('This page shows a view or FetchXML, which find cannot load yet, so find starts with an empty query.');
+        }
+
+        return {
+            open: false,
+            pluralName,
+            logicalName,
+            table,
+            filter,
+            textMode,
+            filterText,
+            columns: splitList(get('$select') ?? ''),
+            sort: splitList(get('$orderby') ?? '').map(part => {
+                const [column, direction] = part.split(/\s+/);
+                return { column, direction: direction?.toLowerCase() === 'desc' ? 'desc' : 'asc' };
+            }),
+            top: get('$top') ?? '',
+            count: get('$count') === 'true',
+            passthrough: parameters.filter(([key]) => !findParameters.includes(key) && !droppedParameters.includes(key)),
+            notes,
+            showProblems: false,
+        };
+    }
+
+    // the query to run: its parameters, the filter as text and the problems which keep it from running
+    function buildFindQuery(find) {
+        const { text: filterText, problems } = find.textMode ? { text: find.filterText.trim(), problems: [] } : writeFilter(find.filter);
+        const columnOf = name => find.table?.columns.get(name);
+        const parameters = [];
+
+        if (find.columns.length) {
+            parameters.push(['$select', find.columns.map(name => columnProperty(name, columnOf(name))).join(',')]);
+        }
+
+        if (filterText) {
+            parameters.push(['$filter', filterText]);
+        }
+
+        const sort = find.sort.filter(s => s.column);
+        if (sort.length) {
+            parameters.push(['$orderby', sort.map(s => `${columnProperty(s.column, columnOf(s.column))} ${s.direction}`).join(',')]);
+        }
+
+        const top = String(find.top ?? '').trim();
+        if (top) {
+            if (!/^\d+$/.test(top) || top === '0') {
+                problems.push('top: needs a whole number');
+            }
+            parameters.push(['$top', top]);
+        }
+
+        if (find.count) {
+            parameters.push(['$count', 'true']);
+        }
+
+        parameters.push(...find.passthrough);
+
+        return { parameters, filterText, problems, url: buildQueryUrl(find.pluralName, parameters) };
+    }
+
+    function runFind() {
+        const find = state.find;
+        const query = buildFindQuery(find);
+
+        if (query.problems.length) {
+            find.showProblems = true;
+            updateFindRequest();
+            return;
+        }
+
+        if (!find.textMode) {
+            rememberFilter(find.pluralName, query.filterText, stripFindState(find.filter));
+        }
+
+        const url = query.url + findHash;
+
+        if (url === window.location.href) {
+            window.location.reload();
+        } else {
+            window.location.href = url;
+        }
+    }
+
+    // the filter without what is only used while editing, e.g. which input gets the focus
+    function stripFindState(filter) {
+        return JSON.parse(JSON.stringify(filter, (key, value) => key === 'focus' || key === 'focusAdd' ? undefined : value));
+    }
+
+    // ---------------------------------------------------------------------
+    // Find: the panel
+    // ---------------------------------------------------------------------
+
+    // Opens find above the rows of the page, with the query of the page
+    async function openFind(pluralName, logicalName) {
+        if (state.find == null || state.find.pluralName !== pluralName) {
+            state.find = await createFind(pluralName, logicalName);
+        }
+
+        state.find.open = true;
+        history.replaceState(null, '', window.location.pathname + window.location.search + findHash);
+
+        // without a chosen layout, the rows become a table when find opens
+        if (state.lastCollection && getCollectionLayout() === 'table' && !document.querySelector('.mainPanel :is(.resultsWrap, .resultsEmpty)')) {
+            await renderPanel(state.lastCollection, document.body, state.lastCollectionPluralName);
+            return;
+        }
+
+        renderFind();
+        state.updatePageActions?.();
+    }
+
+    function closeFind() {
+        state.find.open = false;
+        history.replaceState(null, '', window.location.pathname + window.location.search + '#p');
+
+        state.findSlot?.replaceChildren();
+        state.updatePageActions?.();
+    }
+
+    async function resetFind() {
+        state.find = await createFind(state.find.pluralName, state.find.logicalName);
+        state.find.open = true;
+        renderFind();
+    }
+
+    // 'run · reset · close find', in the header while find is open
+    function createFindActions() {
+        const runLink = actionLink('run', () => runFind(), 'primaryLink');
+        runLink.title = 'Run this query (Enter)';
+
+        const resetLink = actionLink('reset', () => resetFind());
+        resetLink.title = 'Go back to the query of this page';
+
+        const closeLink = actionLink('close find', () => closeFind());
+        closeLink.title = 'Close find, the rows stay as they are';
+
+        return [runLink, resetLink, closeLink];
+    }
+
+    // Renders find into its slot above the rows. Called again after every change of its structure;
+    // typing a value only changes the query and the request.
+    function renderFind() {
+        const find = state.find;
+        const slot = state.findSlot;
+
+        if (!find?.open || !slot) {
+            return;
+        }
+
+        const focusTargets = [];
+        const rootScope = { table: find.table, allowFunctions: true, allowLookups: true, allowCollections: true, focusTargets };
+
+        const filterHeading = el('div', { className: 'findHeading' },
+            el('b', {}, 'Filter'),
+            find.textMode ? null : createMatchSelect(find.filter, 'the filter'),
+            el('span', { className: 'findHeadingActions actions' },
+                find.textMode
+                    ? actionLink('edit as conditions', () => switchToConditions())
+                    : actionLink('edit as text', () => switchToText()),
+                find.textMode ? null : actionLink('clear', () => {
+                    find.filter = newGroup('all');
+                    findNodeTables.set(find.filter, find.table);
+                    renderFind();
+                })));
+
+        const filterColumn = el('div', { className: 'findFilter' },
+            filterHeading,
+            find.notes.map(note => el('div', { className: 'findNote muted' }, note)),
+            find.textMode ? createFilterTextEditor(find) : renderFindChildren(find.filter, rootScope));
+
+        slot.replaceChildren(el('div', { className: 'findSection', on: { keydown: onFindKeyDown } },
+            filterColumn,
+            createFindOptions(find)));
+
+        updateFindRequest();
+
+        focusTargets[0]?.focus();
+    }
+
+    function switchToText() {
+        const find = state.find;
+        find.filterText = writeFilter(find.filter).text;
+        find.textMode = true;
+        renderFind();
+    }
+
+    async function switchToConditions() {
+        const find = state.find;
+
+        try {
+            const filter = readFilter(find.filterText);
+            await resolveFindTables(filter, find.table);
+
+            find.filter = filter;
+            find.textMode = false;
+            find.notes = find.notes.filter(note => !note.endsWith('so the filter is edited as text.'));
+        } catch (error) {
+            find.notes = [...find.notes.filter(note => !note.endsWith('so the filter is edited as text.')), `${error.message}, so the filter is edited as text.`];
+        }
+
+        renderFind();
+    }
+
+    function createFilterTextEditor(find) {
+        return el('textarea', {
+            className: 'findText',
+            ariaLabel: '$filter',
+            spellcheck: false,
+            value: find.filterText,
+            placeholder: `e.g. statecode eq 0 and contains(name,'contoso')`,
+            on: {
+                input: (e) => {
+                    find.filterText = e.target.value;
+                    updateFindRequest();
+                }
+            }
+        });
+    }
+
+    // Enter runs the query, except where Enter does something itself (a search, the add line, a text area).
+    function onFindKeyDown(e) {
+        if (e.key !== 'Enter' || e.isComposing) {
+            return;
+        }
+
+        const isTextArea = e.target.tagName === 'TEXTAREA';
+        const hasOwnEnter = e.target.closest('.recordSearch') || e.target.tagName === 'A';
+
+        if (e.ctrlKey || e.metaKey || (!isTextArea && !hasOwnEnter)) {
+            e.preventDefault();
+            runFind();
+        }
+    }
+
+    // 'all of the following match', 'any of …', 'none of …'
+    function createMatchSelect(node, label) {
+        const select = el('select', {
+            className: 'findQuiet findMatch',
+            ariaLabel: 'how many conditions of ' + label + ' must match',
+            on: {
+                change: () => {
+                    node.match = select.value;
+                    renderFind();
+                }
+            }
+        }, ['all', 'any', 'none'].map(match => el('option', { value: match }, `${match} of the following match`)));
+
+        select.value = node.match;
+        return select;
+    }
+
+    function joinLabel(match) {
+        return match === 'all' ? 'and' : match === 'any' ? 'or' : 'nor';
+    }
+
+    // the lines of a group: its children, each starting with how it joins the one before it, and the add line
+    function renderFindChildren(group, scope) {
+        const lines = group.children.map((child, index) => renderFindNode(child, group, scope, index === 0 ? '' : joinLabel(group.match)));
+
+        lines.push(createFindAddLine(group, scope));
+
+        return lines;
+    }
+
+    function createFindJoin(join) {
+        return el('span', { className: 'findJoin' }, join);
+    }
+
+    function createFindRemove(group, node) {
+        return el('a', {
+            className: 'findRemove',
+            href: '#',
+            title: 'Remove this from the filter',
+            on: {
+                click: (e) => {
+                    e.preventDefault();
+                    group.children = group.children.filter(child => child !== node);
+                    renderFind();
+                }
+            }
+        }, 'remove');
+    }
+
+    // a line of a group, a lookup or related rows, with its children below it
+    function renderFindBlock(join, heading, remove, children) {
+        return [
+            el('div', { className: 'findLine' }, createFindJoin(join), el('span', { className: 'findWide' }, heading), remove),
+            el('div', { className: 'findNested' }, children)
+        ];
+    }
+
+    function renderFindNode(node, group, scope, join) {
+        const remove = createFindRemove(group, node);
+        const childScope = { ...scope, table: findNodeTables.get(node) ?? null };
+
+        switch (node.kind) {
+            case 'condition':
+                return renderConditionLine(node, scope, join, remove);
+
+            case 'group':
+                return renderFindBlock(join, [createMatchSelect(node, 'this group')], remove, renderFindChildren(node, { ...scope, table: childScope.table ?? scope.table }));
+
+            case 'lookup': {
+                const target = childScope.table?.logicalName ?? scope.table?.lookupByNavigation.get(node.navigation)?.table;
+                const heading = [
+                    el('b', {}, node.navigation),
+                    createMuted(target ? '→ ' + target : scope.table ? `is not a lookup of ${scope.table.logicalName}` : ''),
+                    node.children.length > 1 ? createMatchSelect(node, node.navigation) : null
+                ];
+                // the query functions and related rows cannot be used through a lookup
+                return renderFindBlock(join, heading, remove, renderFindChildren(node, { ...childScope, allowFunctions: false, allowCollections: false }));
+            }
+
+            case 'related': {
+                const target = childScope.table?.logicalName ?? scope.table?.collectionByNavigation.get(node.navigation)?.table;
+                const quantifier = el('select', {
+                    className: 'findQuiet',
+                    ariaLabel: 'how many rows of ' + node.navigation + ' must match',
+                    on: {
+                        change: () => {
+                            node.quantifier = quantifier.value;
+                            renderFind();
+                        }
+                    }
+                },
+                    el('option', { value: 'any' }, 'any related row matches'),
+                    el('option', { value: 'all' }, 'all related rows match'),
+                    el('option', { value: 'none' }, 'no related row matches'));
+                quantifier.value = node.quantifier;
+
+                const heading = [
+                    el('b', {}, node.navigation),
+                    createMuted(target ? '→ ' + target : scope.table ? `is not a relationship of ${scope.table.logicalName}` : ''),
+                    quantifier,
+                    node.children.length > 1 ? createMatchSelect(node, node.navigation) : null
+                ];
+                const note = node.children.length === 0
+                    ? el('div', { className: 'findNote muted' }, node.quantifier === 'none' ? 'no conditions: rows without any related row' : node.quantifier === 'any' ? 'no conditions: rows with at least one related row' : 'add the conditions all related rows match')
+                    : null;
+
+                return renderFindBlock(join, heading, remove, [note, renderFindChildren(node, { ...childScope, allowFunctions: false, allowCollections: true })]);
+            }
+        }
+
+        return null;
+    }
+
+    function describeColumn(column) {
+        if (!column) {
+            return null;
+        }
+        return [column.label, findTypeLabels[column.type], column.type === 'lookup' && column.targets.length ? 'to ' + column.targets.join(', ') : null].filter(Boolean).join(', ');
+    }
+
+    function renderConditionLine(node, scope, join, remove) {
+        const column = scope.table?.columns.get(node.column);
+        const type = column?.type ?? node.literalType ?? 'text';
+        const operators = findOperatorsFor(type, column, scope);
+
+        if (!operators.includes(node.operator)) {
+            operators.unshift(node.operator);
+        }
+
+        const operatorSelect = el('select', {
+            className: 'findQuiet findOperator',
+            ariaLabel: 'operator for ' + node.column,
+            on: {
+                change: () => {
+                    const previousKind = findValueKind(node.operator);
+                    node.operator = operatorSelect.value;
+
+                    if (findValueKind(node.operator) !== previousKind) {
+                        node.value = '';
+                        node.values = [];
+                    }
+                    if (!comparisonOperators.includes(node.operator)) {
+                        node.valueColumn = null;
+                    }
+
+                    node.focus = true;
+                    renderFind();
+                }
+            }
+        }, operators.map(operator => el('option', { value: operator }, operatorLabel(operator, type))));
+
+        operatorSelect.value = node.operator;
+
+        const isUnknown = scope.table != null && column == null;
+        const columnName = el('span', {
+            className: 'findColumn' + (isUnknown ? ' findUnknown' : ''),
+            title: isUnknown ? `${node.column} is not a column of ${scope.table.logicalName}` : describeColumn(column) ?? ''
+        }, node.column);
+
+        const value = createFindValue(node, column, type, scope);
+
+        if (node.focus) {
+            delete node.focus;
+            scope.focusTargets.push(value.querySelector('input, select') ?? operatorSelect);
+        }
+
+        return el('div', { className: 'findLine' }, createFindJoin(join), columnName, operatorSelect, el('span', { className: 'findValueCell' }, value), remove);
+    }
+
+    function findInput(node, property, { placeholder, type = 'text', className = '' } = {}) {
+        return el('input', {
+            className: ('findValue ' + className).trim(),
+            type,
+            value: node[property] ?? '',
+            placeholder: placeholder ?? '',
+            ariaLabel: 'value for ' + node.column,
+            spellcheck: false,
+            on: {
+                input: (e) => {
+                    node[property] = e.target.value;
+                    updateFindRequest();
+                }
+            }
+        });
+    }
+
+    function optionLabel(option) {
+        return option.Value + ' : ' + (option.Label?.UserLocalizedLabel?.Label ?? '');
+    }
+
+    // the value of a condition, as fits its operator and the type of its column
+    function createFindValue(node, column, type, scope) {
+        const kind = findValueKind(node.operator);
+        const options = column?.optionSet?.Options ?? [];
+
+        if (kind === 'none') {
+            return el('span');
+        }
+
+        if (kind === 'x') {
+            return findInput(node, 'value', { placeholder: 'x', className: 'findNarrow' });
+        }
+
+        if (kind === 'two') {
+            const pair = [0, 1].map(index => el('input', {
+                className: 'findValue',
+                value: node.values[index] ?? '',
+                placeholder: type === 'date' ? 'yyyy-mm-dd' : '',
+                ariaLabel: (index === 0 ? 'from' : 'to') + ' value for ' + node.column,
+                on: {
+                    input: (e) => {
+                        node.values[index] = e.target.value;
+                        updateFindRequest();
+                    }
+                }
+            }));
+            return el('span', { className: 'findPair' }, pair[0], createMuted('and'), pair[1]);
+        }
+
+        if (kind === 'list') {
+            if (options.length) {
+                return el('span', { className: 'findChecks' }, options.map(option => {
+                    const value = String(option.Value);
+                    const checkbox = el('input', {
+                        type: 'checkbox',
+                        checked: node.values.includes(value),
+                        on: {
+                            change: (e) => {
+                                node.values = e.target.checked ? [...node.values, value] : node.values.filter(v => v !== value);
+                                updateFindRequest();
+                            }
+                        }
+                    });
+                    return el('label', { className: 'findCheck' }, checkbox, optionLabel(option));
+                }));
+            }
+
+            // ids and numbers can be pasted one per line, from a column of a spreadsheet
+            return el('input', {
+                className: 'findValue',
+                value: node.values.join(', '),
+                placeholder: 'values, separated by commas',
+                ariaLabel: 'values for ' + node.column,
+                spellcheck: false,
+                on: {
+                    input: (e) => {
+                        const text = e.target.value;
+                        node.values = type === 'text' ? splitList(text) : text.split(/[\s,;]+/).filter(Boolean);
+                        updateFindRequest();
+                    }
+                }
+            });
+        }
+
+        // one value: a value, or another column of the same row
+        const canCompareColumns = comparisonOperators.includes(node.operator) && scope.table != null && type !== 'choices';
+        let control;
+
+        if (node.valueColumn != null) {
+            const sameType = [...scope.table.columns.values()].filter(c => c.type === type && c.name !== node.column);
+            control = el('select', {
+                className: 'findValue',
+                ariaLabel: 'column to compare ' + node.column + ' with',
+                on: {
+                    change: (e) => {
+                        node.valueColumn = e.target.value;
+                        updateFindRequest();
+                    }
+                }
+            }, el('option', { value: '' }, ''), sameType.map(c => el('option', { value: c.name }, c.name)));
+            control.value = node.valueColumn;
+        } else if ((type === 'choice' && options.length) || type === 'boolean') {
+            const choices = type === 'boolean'
+                ? [{ value: 'false', label: 'false : ' + (column?.optionSet?.FalseOption?.Label?.UserLocalizedLabel?.Label ?? 'false') },
+                   { value: 'true', label: 'true : ' + (column?.optionSet?.TrueOption?.Label?.UserLocalizedLabel?.Label ?? 'true') }]
+                : options.map(option => ({ value: String(option.Value), label: optionLabel(option) }));
+
+            control = el('select', {
+                className: 'findValue',
+                ariaLabel: 'value for ' + node.column,
+                on: {
+                    change: (e) => {
+                        node.value = e.target.value;
+                        updateFindRequest();
+                    }
+                }
+            }, el('option', { value: '' }, ''), choices.map(choice => el('option', { value: choice.value }, choice.label)));
+            control.value = node.value;
+        } else if (type === 'lookup' && column?.targets.length) {
+            control = createFindLookupValue(node, column);
+        } else if (type === 'date' && (!node.value || /^\d{4}-\d{2}-\d{2}$/.test(node.value))) {
+            control = findInput(node, 'value', { type: 'date' });
+        } else {
+            control = findInput(node, 'value', { placeholder: type === 'date' ? 'yyyy-mm-dd' : '' });
+        }
+
+        if (!canCompareColumns) {
+            return control;
+        }
+
+        // 'value' or 'column', only shown on the line you are on, unless it compares with a column
+        const kindSelect = el('select', {
+            className: 'findQuiet findKind' + (node.valueColumn != null ? ' findKindColumn' : ''),
+            ariaLabel: 'compare ' + node.column + ' with a value or a column',
+            title: 'Compare with a value, or with another column of the same row',
+            on: {
+                change: () => {
+                    node.valueColumn = kindSelect.value === 'column' ? '' : null;
+                    node.value = '';
+                    node.focus = true;
+                    renderFind();
+                }
+            }
+        }, el('option', { value: 'value' }, 'value'), el('option', { value: 'column' }, 'column'));
+        kindSelect.value = node.valueColumn != null ? 'column' : 'value';
+
+        return el('span', { className: 'findValueRow' }, kindSelect, control);
+    }
+
+    // a lookup value: search a row of the table it points to, or paste an id
+    function createFindLookupValue(node, column) {
+        const targets = column.targets;
+        const tableSelect = targets.length > 1
+            ? el('select', { className: 'findQuiet', ariaLabel: 'table of ' + node.column, on: { change: () => search.tableChanged() } }, targets.map(t => el('option', { value: t }, t)))
+            : null;
+
+        if (tableSelect && node.valueTable) {
+            tableSelect.value = node.valueTable;
+        }
+
+        const search = createRecordSearch({
+            getLogicalName: () => tableSelect?.value ?? targets[0],
+            getIdColumn: entity => entity.PrimaryIdAttribute,
+            placeholder: 'search a row, or paste an id'
+        });
+
+        search.input.value = node.value ?? '';
+        search.input.classList.add('findValue');
+        search.input.ariaLabel = 'value for ' + node.column;
+        search.preview.textContent = node.valueName ?? '';
+        search.preview.classList.add('muted', 'findLookupName');
+
+        search.input.addEventListener('input', () => {
+            node.value = search.input.value;
+            node.valueName = null;
+            updateFindRequest();
+        });
+
+        // a row was picked, or the id was found
+        search.input.addEventListener('change', () => {
+            node.value = search.value();
+            node.valueName = search.preview.textContent;
+            node.valueTable = tableSelect?.value;
+            updateFindRequest();
+        });
+
+        // the name of a row which was not picked here, e.g. from the url
+        if (node.value && node.valueName == null) {
+            search.search();
+        }
+
+        return el('span', { className: 'findLookupValue' }, tableSelect, search.element, search.preview);
+    }
+
+    // The last line of a group: type to add a column, a lookup to filter through, related rows or a group
+    function createFindAddLine(group, scope) {
+        const input = el('input', {
+            className: 'findAdd',
+            placeholder: 'add a column, group or related table',
+            ariaLabel: 'add a column, group or related table',
+            autocomplete: 'off',
+            spellcheck: false,
+            on: {
+                input: () => showItems(),
+                focus: () => showItems(),
+                blur: () => setVisible(results, false),
+                keydown: (e) => onKeyDown(e)
+            }
+        });
+
+        const results = el('div', { className: 'recordSearchResults findAddResults pfwa-hidden', on: { mousedown: (e) => e.preventDefault() } });
+        let items = [];
+        let activeIndex = 0;
+
+        if (group.focusAdd) {
+            delete group.focusAdd;
+            scope.focusTargets.push(input);
+        }
+
+        function allItems() {
+            const table = scope.table;
+            const columns = [...(table?.columns.values() ?? [])].map(column => ({
+                name: column.name,
+                search: [column.name, column.label].join(' ').toLowerCase(),
+                detail: [describeColumn(column), column.hiddenInAdvancedFind ? 'not in advanced find' : null].filter(Boolean).join(' · '),
+                add: () => {
+                    const operators = findOperatorsFor(column.type, column, scope);
+                    group.children.push({ kind: 'condition', column: column.name, operator: operators[0], value: '', values: [], valueColumn: null, focus: true });
+                }
+            }));
+
+            const lookups = scope.allowLookups ? (table?.lookups ?? []).map(lookup => ({
+                name: `${lookup.navigation} → ${lookup.table}`,
+                search: [lookup.navigation, lookup.table, lookup.column].join(' ').toLowerCase(),
+                detail: `lookup: conditions on the ${lookup.table} it points to`,
+                add: () => addBlock({ kind: 'lookup', navigation: lookup.navigation, match: 'all', children: [] }, lookup.table)
+            })) : [];
+
+            const collections = scope.allowCollections ? (table?.collections ?? []).map(collection => ({
+                name: `${collection.navigation} → ${collection.table}`,
+                search: [collection.navigation, collection.table].join(' ').toLowerCase(),
+                detail: 'related rows: any, all or none of them match',
+                add: () => addBlock({ kind: 'related', navigation: collection.navigation, quantifier: 'any', match: 'all', children: [] }, collection.table)
+            })) : [];
+
+            const groupItem = {
+                name: 'group',
+                search: 'group ( )',
+                detail: 'conditions of which all, any or none match',
+                add: () => {
+                    const node = newGroup('any');
+                    node.focusAdd = true;
+                    findNodeTables.set(node, scope.table);
+                    group.children.push(node);
+                }
+            };
+
+            return [...columns, ...lookups, ...collections, groupItem];
+        }
+
+        async function addBlock(node, logicalName) {
+            node.focusAdd = true;
+            group.children.push(node);
+            findNodeTables.set(node, await retrieveFindTable(logicalName).catch(() => null));
+        }
+
+        function showItems() {
+            const text = input.value.trim().toLowerCase();
+            const matches = allItems().filter(item => !text || item.search.includes(text) || item.name.toLowerCase().includes(text));
+
+            // the names which start with the text first
+            matches.sort((a, b) => Number(!a.name.toLowerCase().startsWith(text)) - Number(!b.name.toLowerCase().startsWith(text)));
+            items = matches.slice(0, 80);
+
+            results.replaceChildren(...items.map((item, index) => el('div', {
+                className: 'recordSearchItem',
+                on: { click: () => pick(index), mousemove: () => setActive(index) }
+            },
+                el('div', { className: 'recordSearchName' }, item.name),
+                item.detail ? el('div', { className: 'recordSearchDetail' }, item.detail) : null)));
+
+            setVisible(results, items.length > 0 && document.activeElement === input);
+            setActive(0);
+        }
+
+        function setActive(index) {
+            activeIndex = index;
+            [...results.children].forEach((child, i) => child.classList.toggle('active', i === index));
+            results.children[index]?.scrollIntoView({ block: 'nearest' });
+        }
+
+        async function pick(index) {
+            const item = items[index];
+            if (!item) {
+                return;
+            }
+            input.value = '';
+            setVisible(results, false);
+            await item.add();
+            renderFind();
+        }
+
+        function onKeyDown(e) {
+            const isOpen = !results.classList.contains('pfwa-hidden');
+
+            if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && items.length) {
+                e.preventDefault();
+                if (!isOpen) {
+                    showItems();
+                    return;
+                }
+                setActive((activeIndex + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length);
+            } else if (e.key === 'Enter' && isOpen) {
+                e.preventDefault();
+                e.stopPropagation(); // not a run
+                pick(activeIndex);
+            } else if (e.key === 'Escape' && isOpen) {
+                e.preventDefault();
+                setVisible(results, false);
+            }
+        }
+
+        return el('div', { className: 'findLine findAddLine' }, createFindJoin(''), el('span', { className: 'findWide' }, el('span', { className: 'recordSearch findAddSearch' }, input, results)));
+    }
+
+    // Columns, sort, rows and the request, next to the filter
+    function createFindOptions(find) {
+        const columnNames = el('datalist', { id: 'pfwaFindColumns' }, [...(find.table?.columns.keys() ?? [])].map(name => el('option', { value: name })));
+
+        const columnsInput = el('input', {
+            className: 'findValue',
+            value: find.columns.join(', '),
+            placeholder: 'all columns',
+            ariaLabel: 'columns',
+            spellcheck: false,
+            on: {
+                input: (e) => {
+                    find.columns = splitList(e.target.value);
+                    updateFindRequest();
+                }
+            }
+        });
+
+        const sortLines = find.sort.map(sort => {
+            const columnInput = el('input', {
+                className: 'findValue',
+                value: sort.column,
+                placeholder: 'column',
+                ariaLabel: 'sort by column',
+                spellcheck: false,
+                on: {
+                    input: (e) => {
+                        sort.column = e.target.value.trim();
+                        updateFindRequest();
+                    }
+                }
+            });
+            columnInput.setAttribute('list', 'pfwaFindColumns');
+
+            const direction = el('select', {
+                className: 'findQuiet',
+                ariaLabel: 'sort direction',
+                on: {
+                    change: (e) => {
+                        sort.direction = e.target.value;
+                        updateFindRequest();
+                    }
+                }
+            }, el('option', { value: 'asc' }, 'ascending'), el('option', { value: 'desc' }, 'descending'));
+            direction.value = sort.direction;
+
+            const remove = el('a', {
+                className: 'findRemove',
+                href: '#',
+                on: {
+                    click: (e) => {
+                        e.preventDefault();
+                        find.sort = find.sort.filter(s => s !== sort);
+                        renderFind();
+                    }
+                }
+            }, 'remove');
+
+            return el('div', { className: 'findSortLine' }, columnInput, direction, remove);
+        });
+
+        const addSortLink = actionLink('add sort', () => {
+            find.sort.push({ column: '', direction: 'asc' });
+            renderFind();
+            [...state.findSlot.querySelectorAll('.findSortLine input')].pop()?.focus();
+        });
+
+        const topInput = el('input', {
+            className: 'findValue findNarrow',
+            value: find.top,
+            placeholder: 'all',
+            ariaLabel: 'top',
+            on: {
+                input: (e) => {
+                    find.top = e.target.value;
+                    updateFindRequest();
+                }
+            }
+        });
+
+        const countCheckbox = el('input', {
+            type: 'checkbox',
+            checked: find.count,
+            on: {
+                change: (e) => {
+                    find.count = e.target.checked;
+                    updateFindRequest();
+                }
+            }
+        });
+
+        const copyUrl = actionLink('copy url', (e) => copyFindText(e.target, buildFindQuery(find).url));
+        copyUrl.title = 'Copy the url of this query';
+        const copyFilter = actionLink('copy $filter', (e) => copyFindText(e.target, buildFindQuery(find).filterText));
+        copyFilter.title = 'Copy the $filter, e.g. for List rows in Power Automate';
+
+        state.findRequest = el('div', { className: 'findRequest' });
+        state.findProblems = el('div', { className: 'findProblems' });
+
+        return el('div', { className: 'findOptions' },
+            columnNames,
+            el('div', { className: 'findHeading' }, el('b', {}, 'Columns')),
+            columnsInput,
+            el('div', { className: 'findHeading' }, el('b', {}, 'Sort')),
+            sortLines,
+            el('div', { className: 'actions' }, addSortLink),
+            el('div', { className: 'findHeading' }, el('b', {}, 'Rows')),
+            el('div', { className: 'findRows' },
+                el('label', {}, 'top ', topInput),
+                el('label', {}, countCheckbox, 'count all rows')),
+            el('div', { className: 'findHeading' }, el('b', {}, 'Request'), el('span', { className: 'findHeadingActions actions' }, copyUrl, copyFilter)),
+            state.findRequest,
+            state.findProblems);
+    }
+
+    async function copyFindText(link, text) {
+        try {
+            await navigator.clipboard.writeText(text);
+            link.classList.add('copied');
+            setTimeout(() => link.classList.remove('copied'), 400);
+        } catch {
+            alert('Failed to copy');
+        }
+    }
+
+    // the request as it will be sent, a parameter per line, and what keeps it from running
+    function updateFindRequest() {
+        const find = state.find;
+
+        if (!state.findRequest || !find) {
+            return;
+        }
+
+        const query = buildFindQuery(find);
+        const lines = ['GET ' + find.pluralName, ...query.parameters.map(([key, value], index) => (index === 0 ? '?' : '&') + key + '=' + value)];
+
+        state.findRequest.textContent = lines.join('\n');
+
+        const problems = find.showProblems ? query.problems : [];
+        state.findProblems.replaceChildren(...problems.map(problem => el('div', {}, problem)));
+    }
+
+    // ---------------------------------------------------------------------
+    // Results as a table
+    // ---------------------------------------------------------------------
+
+    function getSavedLayout() {
+        try {
+            return localStorage.getItem(layoutStorageKey);
+        } catch {
+            return null;
+        }
+    }
+
+    // 'table' or 'expanded'. Without a choice, rows are shown as a table while find is open
+    function getCollectionLayout() {
+        const layout = getSavedLayout();
+
+        if (layout === 'table' || layout === 'expanded') {
+            return layout;
+        }
+
+        return window.location.hash === findHash || state.find?.open ? 'table' : 'expanded';
+    }
+
+    function setCollectionLayout(layout) {
+        try {
+            localStorage.setItem(layoutStorageKey, layout);
+        } catch {
+            // ignore
+        }
+
+        renderPanel(state.lastCollection, document.body, state.lastCollectionPluralName);
+    }
+
+    // switches to the other layout: 'table' or 'expanded'
+    function createLayoutLink() {
+        const other = getCollectionLayout() === 'table' ? 'expanded' : 'table';
+        const link = actionLink(other, () => setCollectionLayout(other));
+        link.title = other === 'table' ? 'Show the rows as a table, a line per row' : 'Show the rows with all their details';
+
+        return link;
+    }
+
+    // the columns of the table: in the order of $select when there is one, otherwise the primary name first and
+    // the others as in the expanded layout. The primary key only when it is selected, the actions link to the row.
+    function collectTableColumns(records, primaryIdAttribute, primaryNameAttribute) {
+        const present = new Set();
+
+        for (const record of records) {
+            for (const key of Object.keys(record)) {
+                if (!isAnnotation(key) && !hiddenKeys.includes(key)) {
+                    present.add(key);
+                }
+            }
+        }
+
+        const selected = splitList(readQueryParameters(window.location.search).find(([key]) => key === '$select')?.[1] ?? '');
+        const rest = sortKeys([...present].filter(key => !selected.includes(key) && key !== primaryIdAttribute));
+        const columns = [...selected.filter(key => present.has(key)), ...rest];
+
+        return columns.includes(primaryNameAttribute) ? [primaryNameAttribute, ...columns.filter(key => key !== primaryNameAttribute)] : columns;
+    }
+
+    // the url of this page sorted by a column, clicking it again reverses the order
+    function createSortHeaderLink(key, label, currentSort) {
+        const isCurrent = currentSort?.column === key;
+        const direction = isCurrent && currentSort.direction === 'asc' ? 'desc' : 'asc';
+        const parameters = readQueryParameters(window.location.search).filter(([k]) => k !== '$orderby' && k !== '$skiptoken');
+
+        parameters.push(['$orderby', `${key} ${direction}`]);
+
+        return el('a', {
+            className: 'sortHeader',
+            href: buildQueryUrl(resourcePath, parameters) + window.location.hash,
+            title: `Sort by ${label}, ${direction === 'asc' ? 'ascending' : 'descending'}`
+        }, label, isCurrent ? (currentSort.direction === 'asc' ? ' ↑' : ' ↓') : '');
+    }
+
+    // a lookup shows the name of the row it points to, and copies its id
+    function createLookupNameField(name, id) {
+        const field = el('span', { className: 'string field inlineField' },
+            el('span', { className: 'fieldText' }, el('span', { className: 'copyValue' }, formatDisplayText(name ?? id))));
+
+        field.copyText = id;
+        field.addEventListener('click', () => copyFieldToClipboard(field, id));
+
+        return field;
+    }
+
+    // A value in the table. Choices and yes or no show their label after the value, as in the expanded layout.
+    // Money, numbers and dates show the value itself, their formatted value says the same, only longer.
+    function createTableCell(record, key) {
+        const value = record[key];
+
+        if (isObject(value)) {
+            return { content: createMuted(Array.isArray(value) ? `[${value.length} rows]` : '{…}') };
+        }
+
+        if (key.startsWith('_') && key.endsWith('_value')) {
+            return { content: value == null ? createField('null', value, { extraClasses: ['inlineField'] }) : createLookupNameField(record[key + formattedValueType], value) };
+        }
+
+        const formatted = record[key + formattedValueType];
+        const showsLabel = formatted != null && (typeof value === 'boolean' || (isNumber(value) && !/\d/.test(formatted)));
+        const content = createField(determineType(value), value, { formattedValue: showsLabel ? formatted : undefined, extraClasses: ['inlineField'] });
+
+        return { content, isNumber: isNumber(value) && !showsLabel };
+    }
+
+    // Collections as a table: a line per row and a column per column, so the values of a column line up
+    function renderCollectionTable(json, { logicalName, pluralName, primaryIdAttribute, primaryNameAttribute, relationship }, canSort) {
+        const records = json.value;
+
+        if (records.length === 0) {
+            return el('div', { className: 'resultsEmpty muted' }, 'no rows');
+        }
+
+        const keys = collectTableColumns(records, primaryIdAttribute, primaryNameAttribute);
+        const [sortKey, sortDirection] = (readQueryParameters(window.location.search).find(([key]) => key === '$orderby')?.[1] ?? '').split(',')[0].trim().split(/\s+/);
+        const currentSort = sortKey ? { column: sortKey, direction: sortDirection?.toLowerCase() === 'desc' ? 'desc' : 'asc' } : null;
+
+        const cells = records.map(record => keys.map(key => createTableCell(record, key)));
+
+        // a column of numbers is aligned right, so its digits line up
+        const numeric = keys.map((key, index) => cells.some(row => row[index].isNumber) && cells.every(row => row[index].isNumber || records[cells.indexOf(row)][key] == null));
+
+        const headerCells = keys.map((key, index) => {
+            const label = /^_.+_value$/.test(key) ? lookupFieldName(key) : key;
+            return el('th', { scope: 'col', className: numeric[index] ? 'numeric' : '' },
+                canSort ? createSortHeaderLink(key, label, currentSort) : label);
+        });
+
+        const rows = records.map((record, rowIndex) => {
+            const id = record[primaryIdAttribute];
+            const previewLink = id != null && logicalName ? actionLink('preview', () => previewRecord(pluralName, stripBraces(id))) : null;
+            if (previewLink) {
+                previewLink.title = 'Show this row next to the others';
+            }
+
+            const actions = el('span', { className: 'actions' }, createRowActions(logicalName, pluralName, id, relationship), previewLink);
+
+            return el('tr', {},
+                keys.map((key, index) => {
+                    const { content } = cells[rowIndex][index];
+                    const cell = el('div', { className: 'resultsCell' }, key === primaryNameAttribute ? el('b', {}, content) : content);
+                    return el(key === primaryNameAttribute ? 'th' : 'td', { className: numeric[index] ? 'numeric' : '', scope: key === primaryNameAttribute ? 'row' : undefined }, cell);
+                }),
+                el('td', { className: 'rowActions' }, actions));
+        });
+
+        return el('div', { className: 'resultsWrap' },
+            el('table', { className: 'resultsTable' },
+                el('thead', {}, el('tr', {}, headerCells, el('th', { scope: 'col', className: 'rowActions' }, ''))),
+                el('tbody', {}, rows)));
+    }
+
+    // ---------------------------------------------------------------------
     // Page
     // ---------------------------------------------------------------------
 
@@ -3359,6 +5384,407 @@
             /* the panel scrolls by itself, and sticky is measured inside its padding: stick at the very top */
             .prePreviewed .pfwa-toolbar {
                 top: -10px;
+            }
+
+            /* find: the filter on the left, the columns, sort, rows and request on the right */
+
+            .findSection {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 16px 36px;
+                margin: -6px -10px 8px;
+                padding: 12px 14px 16px;
+                background: rgba(0, 0, 0, 0.03);
+                border-bottom: 1px solid rgba(128, 128, 128, 0.4);
+                white-space: normal;
+                text-wrap: wrap;
+                line-height: 1.25;
+            }
+
+            .findFilter {
+                flex: 1.7 1 520px;
+                min-width: 0;
+            }
+
+            .findOptions {
+                flex: 1 1 340px;
+                min-width: 0;
+            }
+
+            .findSection input, .findSection select, .findSection textarea {
+                font-family: inherit !important;
+                color: inherit;
+                box-sizing: border-box;
+                min-width: 0;
+                margin: 0;
+            }
+
+            .panel .findSection input:not([type="checkbox"]), .panel .findSection select {
+                width: 100%;
+                height: 24px;
+                margin: 0;
+                padding: 0 6px;
+                background: transparent;
+                border: 1px solid transparent;
+            }
+
+            .panel .findSection input[type="checkbox"] {
+                width: auto;
+                margin: 0 6px 0 0;
+                vertical-align: -2px;
+            }
+
+            /* only the values are boxed, the column and the operator stay quiet */
+            .panel .findSection input.findValue, .panel .findSection select.findValue {
+                background: white;
+                border-color: #b8b8b8;
+            }
+
+            .findSection select.findQuiet {
+                color: #555;
+                cursor: pointer;
+            }
+
+            .findSection .findQuiet:hover, .findSection .findQuiet:focus {
+                border-color: rgba(128, 128, 128, 0.5) !important;
+            }
+
+            .findHeading {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                min-height: 24px;
+                margin-top: 14px;
+            }
+
+            .findFilter > .findHeading:first-child, .findOptions > .findHeading:nth-child(2) {
+                margin-top: 0;
+            }
+
+            .findHeading > select {
+                flex: 0 1 250px;
+            }
+
+            .findHeadingActions {
+                margin-left: auto;
+                white-space: nowrap;
+            }
+
+            .findNote {
+                margin: 4px 0 4px 34px;
+            }
+
+            /* a line of the filter: how it joins the line before it, the column, the operator, the value and remove */
+            .findLine {
+                display: grid;
+                grid-template-columns: 30px minmax(0, 1fr) minmax(0, 0.9fr) minmax(0, 1.3fr) 56px;
+                gap: 4px;
+                align-items: center;
+                min-height: 28px;
+            }
+
+            .findLine:hover, .findLine:focus-within {
+                background: rgba(128, 128, 128, 0.08);
+            }
+
+            .findJoin {
+                color: gray;
+                text-align: right;
+            }
+
+            .findColumn {
+                padding-left: 7px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .findUnknown {
+                text-decoration: underline wavy firebrick;
+            }
+
+            /* a group, lookup or related rows: what it is spans the line, its lines are indented below it */
+            .findWide {
+                grid-column: 2 / 5;
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                min-width: 0;
+            }
+
+            .findWide > b {
+                padding-left: 7px;
+            }
+
+            .findWide > select {
+                flex: 0 1 250px;
+            }
+
+            .findNested {
+                margin-left: 34px;
+                padding-left: 8px;
+                border-left: 1px solid rgba(128, 128, 128, 0.4);
+            }
+
+            .findRemove {
+                visibility: hidden;
+                color: gray;
+                justify-self: end;
+                padding-right: 4px;
+            }
+
+            .findLine:hover > .findRemove, .findLine:focus-within > .findRemove, .findSortLine:hover > .findRemove, .findRemove:focus {
+                visibility: visible;
+            }
+
+            .findValueCell, .findValueRow, .findPair, .findLookupValue {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                min-width: 0;
+            }
+
+            .findValueRow > .findKind {
+                flex: 0 0 auto;
+                width: auto !important;
+            }
+
+            /* 'value or column' only on the line you are on, unless it compares with a column */
+            .findLine:not(:hover, :focus-within) .findKind:not(.findKindColumn) {
+                display: none;
+            }
+
+            .findLookupValue > .recordSearch {
+                flex: 1 1 auto;
+                min-width: 0;
+            }
+
+            .findLookupValue > select {
+                flex: 0 0 auto;
+                width: auto !important;
+            }
+
+            .findLookupName {
+                margin: 0;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                max-width: 20ch;
+            }
+
+            .findSection .recordSearchResults {
+                left: 0;
+            }
+
+            .panel .findSection input.findNarrow {
+                width: 64px;
+            }
+
+            .findChecks {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 2px 2ch;
+                padding: 3px 0;
+            }
+
+            .findCheck {
+                white-space: nowrap;
+                cursor: pointer;
+            }
+
+            .findAddSearch {
+                display: block;
+                flex: 0 1 330px;
+            }
+
+            .panel .findSection input.findAdd {
+                border: 1px dashed #a8a8a8;
+            }
+
+            .panel .findSection textarea.findText {
+                display: block;
+                width: 100%;
+                min-height: 8lh;
+                margin-top: 6px;
+                padding: 6px;
+                white-space: pre-wrap;
+            }
+
+            .findSortLine {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 56px;
+                gap: 4px;
+                align-items: center;
+                margin-top: 4px;
+            }
+
+            .findOptions > .actions {
+                margin-top: 4px;
+            }
+
+            .findRows {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 6px 3ch;
+                margin-top: 6px;
+            }
+
+            .findRows label {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                cursor: pointer;
+            }
+
+            .findRequest {
+                margin-top: 6px;
+                padding: 8px 10px;
+                font-size: 12px;
+                line-height: 1.5;
+                white-space: pre-wrap;
+                word-break: break-all;
+                background: white;
+                border: 1px solid #c8c8c8;
+            }
+
+            .findProblems > div {
+                margin-top: 4px;
+                color: firebrick;
+            }
+
+            @media (prefers-color-scheme: dark) {
+                .findSection {
+                    background: rgba(0, 0, 0, 0.16);
+                }
+
+                .panel .findSection input:not([type="checkbox"]), .panel .findSection select {
+                    color: #e4e4e4;
+                }
+
+                .panel .findSection input.findValue, .panel .findSection select.findValue {
+                    background: #131313;
+                    border-color: #484848;
+                }
+
+                .panel .findSection select.findQuiet, .findJoin, .findRemove {
+                    color: #a8a8a8;
+                }
+
+                .findSection select option {
+                    background: #131313;
+                }
+
+                .findSection input::placeholder, .findSection textarea::placeholder {
+                    color: #9a9a9a;
+                }
+
+                .panel .findSection input.findAdd {
+                    border-color: #5a5a5a;
+                }
+
+                .findRequest {
+                    background: #131313;
+                    border-color: #444;
+                    color: #b4b4b4;
+                }
+
+                .findProblems > div {
+                    color: #ff7575;
+                }
+
+                .findUnknown {
+                    text-decoration-color: #ff5c5c;
+                }
+            }
+
+            /* rows as a table: a line per row, so the values of a column line up */
+
+            .resultsWrap {
+                overflow-x: auto;
+            }
+
+            .panel table.resultsTable {
+                width: auto;
+                min-width: 100%;
+                table-layout: auto;
+                border: 0;
+                border-collapse: separate;
+                border-spacing: 0;
+                color: inherit;
+            }
+
+            .panel .resultsTable th, .panel .resultsTable td {
+                height: 27px;
+                padding: 0 8px;
+                border: 0;
+                border-bottom: 1px solid rgba(128, 128, 128, 0.18);
+                text-align: left;
+                font-weight: normal;
+                white-space: nowrap;
+                overflow: visible;
+                vertical-align: middle;
+            }
+
+            .panel .resultsTable thead th {
+                color: gray;
+                border-bottom-color: rgba(128, 128, 128, 0.45);
+            }
+
+            .panel .resultsTable tbody tr:last-child > * {
+                border-bottom: 0;
+            }
+
+            .panel .resultsTable tbody tr:hover > * {
+                background: rgba(128, 128, 128, 0.08);
+            }
+
+            .panel .resultsTable .numeric {
+                text-align: right;
+            }
+
+            .resultsCell {
+                max-width: 40ch;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+
+            .resultsCell .field, .resultsCell .field > .fieldText {
+                display: inline;
+            }
+
+            .sortHeader {
+                color: inherit;
+                text-decoration: none;
+            }
+
+            .sortHeader:hover {
+                text-decoration: underline;
+            }
+
+            .panel .resultsTable td.rowActions {
+                text-align: right;
+            }
+
+            /* the actions on a row stay in the background of the values */
+            .resultsTable .rowActions a:not(:hover) {
+                color: gray;
+            }
+
+            @media (prefers-color-scheme: dark) {
+                .resultsTable .rowActions a:not(:hover) {
+                    color: #8c8c8c;
+                }
+            }
+
+            .resultsEmpty {
+                padding: 8px 0;
+            }
+
+            @media (prefers-color-scheme: dark) {
+                .panel .resultsTable thead th, .sortHeader {
+                    color: #9a9a9a;
+                }
             }
 
             /* flow editor */
